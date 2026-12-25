@@ -1,0 +1,1489 @@
+"""The "why" engine, re-execution mode (no rr needed).
+
+explain_crash() looks at a stopped crash, picks memory locations that hold
+the bad value or corrupted allocator metadata, then re-runs the program with
+hardware watchpoints on them to find the instructions that wrote there.
+GDB disables ASLR by default, so heap addresses repeat across runs.
+"""
+
+from __future__ import annotations
+
+import os
+import textwrap
+import shutil
+import re
+import struct
+from typing import Dict, List, Optional, Tuple
+
+import gdb  # type: ignore
+
+from whydbg import gdb_plugin as gp
+from whydbg import timeline as tl
+from whydbg import heap as heapmod
+from whydbg.tracker import Allocation, Frame
+
+MASK64 = (1 << 64) - 1
+MASK56 = (1 << 56) - 1  # aarch64 reports PCs/fault addresses with the top byte cleared
+MAX_WATCH = 4  # hardware watchpoint registers on x86-64 and most aarch64 cores
+MAX_SCAN = 64 << 20
+
+SIGNALS = {4: "SIGILL", 6: "SIGABRT", 7: "SIGBUS", 8: "SIGFPE", 11: "SIGSEGV"}
+ALLOCATOR_PREFIXES = ("_int_", "tcache_", "malloc_", "unlink_chunk", "malloc_consolidate",
+                      "__libc_malloc", "__libc_free", "__libc_calloc", "__libc_realloc")
+X86_REGS = r"\b(r[abcd]x|r[sd]i|r[sb]p|r(?:8|9|1[0-5]))\b"
+ARM_REGS = r"\b(x(?:[12]?\d|30))\b"
+
+
+# ------------------------------------------------------------------ frames
+
+def frame_of(f: "gdb.Frame") -> Frame:
+    sal = f.find_sal()
+    return Frame(f.pc(), f.name(), sal.symtab.filename if sal.symtab else None,
+                 sal.line if sal.symtab else None)
+
+
+def is_user(f: "gdb.Frame") -> bool:
+    if gp.is_system_frame(f):
+        return False
+    so = gp.objfile_name(f.pc())
+    if so is None:
+        return f.name() is not None or f.find_sal().symtab is not None
+    return True
+
+
+def stack(limit: int = 16) -> List["gdb.Frame"]:
+    out: List[gdb.Frame] = []
+    f = gdb.newest_frame()
+    while f is not None and len(out) < limit:
+        out.append(f)
+        try:
+            f = f.older()
+        except gdb.error:
+            break
+    return out
+
+
+def first_user(frames: List["gdb.Frame"]) -> Optional["gdb.Frame"]:
+    return next((f for f in frames if is_user(f)), None)
+
+
+def in_allocator(frames: List["gdb.Frame"]) -> bool:
+    for f in frames[:8]:
+        name = f.name() or ""
+        if name in gp.ALLOC_FUNCS or name.startswith(ALLOCATOR_PREFIXES):
+            return True
+        if is_user(f):
+            return False
+    return False
+
+
+# ------------------------------------------------------------ process state
+
+def signal_info() -> dict:
+    if not gp.is_live() and gp.connection_type() != "core":
+        return {}
+    try:
+        si = gdb.parse_and_eval("$_siginfo")
+        signo = int(si["si_signo"])
+    except gdb.error:
+        name = gp.LAST_SIGNAL
+        return {"signo": gp.CRASH_SIGNALS[name], "name": name} if name in gp.CRASH_SIGNALS else {}
+    info = {"signo": signo, "name": SIGNALS.get(signo, f"signal {signo}")}
+    if signo in (4, 7, 8, 11):
+        try:
+            info["fault_addr"] = int(si["_sifields"]["_sigfault"]["si_addr"]) & MASK64
+        except gdb.error:
+            pass
+    return info
+
+
+def readable(addr: int) -> bool:
+    try:
+        gp._read(addr, 1)
+        return True
+    except Exception:
+        return False
+
+
+def abort_message(frames: List["gdb.Frame"]) -> Optional[str]:
+    """glibc's abort reason, e.g. "free(): double free detected in tcache 2"."""
+    names = ("malloc_printerr", "__malloc_printerr", "__fortify_fail",
+             "__libc_message", "__libc_message_impl")
+    for name in names:  # most specific first
+        for f in frames:
+            if f.name() != name:
+                continue
+            for var in ("str", "msg", "fmt"):
+                try:
+                    text = f.read_var(var).string()
+                except Exception:
+                    continue
+                if "%" not in text:
+                    return text.strip()
+    return None
+
+
+def bad_values(sig: dict) -> List[Tuple[int, str]]:
+    """Values that look like the pointer the program crashed on."""
+    out: List[Tuple[int, str]] = []
+    pc = int(gdb.parse_and_eval("$pc")) & MASK64
+    if not readable(pc):
+        out.append((pc, "program counter"))
+    fa = sig.get("fault_addr")
+    if fa and fa >= 0x1000 and not readable(fa):
+        out.append((fa, "fault address"))
+    if readable(pc) and sig.get("signo") in (7, 11):
+        try:
+            insn = gdb.execute("x/i $pc", to_string=True).split(":", 1)[-1]
+        except gdb.error:
+            insn = ""
+        arch = gdb.selected_frame().architecture().name()
+        regs = re.findall(X86_REGS if "x86-64" in arch else ARM_REGS, insn)
+        for reg in dict.fromkeys(regs):
+            try:
+                v = int(gdb.parse_and_eval(f"${reg}")) & MASK64
+            except gdb.error:
+                continue
+            if v >= 0x10000 and not readable(v):
+                out.append((v, f"register {reg}"))
+    return out
+
+
+def guess_fault_addr(sig: dict) -> Optional[int]:
+    """When the target gives no si_addr (qemu-user), look for a null-ish base
+    register in the faulting instruction."""
+    if sig.get("fault_addr") is not None or sig.get("signo") not in (7, 11):
+        return sig.get("fault_addr")
+    try:
+        pc = int(gdb.parse_and_eval("$pc")) & MASK64
+        if not readable(pc):
+            return None
+        insn = gdb.execute("x/i $pc", to_string=True).split(":", 1)[-1]
+    except gdb.error:
+        return None
+    arch = gdb.selected_frame().architecture().name()
+    for reg in re.findall(X86_REGS if "x86-64" in arch else ARM_REGS, insn):
+        try:
+            v = int(gdb.parse_and_eval(f"${reg}")) & MASK64
+        except gdb.error:
+            continue
+        if v < 0x1000:
+            return v
+    return None
+
+
+def find_in_heap(h: heapmod.Heap, value: int, limit: int = 8) -> List[int]:
+    size = min(h.end - h.start, MAX_SCAN)
+    data = gp._read(h.start, size)
+    words = memoryview(data)[: size - size % 8].cast("Q")
+    want, want56 = value & MASK64, value & MASK56
+    out: List[int] = []
+    for i, w in enumerate(words):
+        if w == want or (w & MASK56) == want56:
+            out.append(h.start + 8 * i)
+            if len(out) >= limit:
+                break
+    return out
+
+
+# ---------------------------------------------------------------- pointers
+
+def classify(addr: int) -> dict:
+    """Where a pointer points, in terms of tracked allocations."""
+    hist = gp.TRACKER.history(addr)
+    if not hist:
+        return {"status": "untracked"}
+    cur = gp.TRACKER.current(addr)
+    last = hist[-1]
+    freed = [a for a in hist if not a.live]
+    out = {"allocations": [a.alloc.seq for a in hist]}
+    if cur is None:
+        out.update(status="dangling", freed_at=last.free.seq)
+    elif freed:
+        out.update(status="reused", freed_at=freed[-1].free.seq, reused_by=cur.alloc.seq)
+    else:
+        out.update(status="live", allocated_at=cur.alloc.seq)
+    return out
+
+
+def source_line(f: "gdb.Frame") -> Optional[str]:
+    sal = f.find_sal()
+    if not sal.symtab:
+        return None
+    try:
+        with open(sal.symtab.fullname()) as fh:
+            lines = fh.read().splitlines()
+        return lines[sal.line - 1].strip() if 0 < sal.line <= len(lines) else None
+    except OSError:
+        return None
+
+
+def _pointer_values(f: "gdb.Frame", depth: int = 1,
+                    globals_too: bool = True) -> List[Tuple[str, str, int]]:
+    """(name, type, value) of pointer and reference locals and arguments, plus
+    pointer fields of struct locals (`w.slot`), in the frame's innermost scope out."""
+    out: List[Tuple[str, str, int]] = []
+    try:
+        block = f.block()
+    except RuntimeError:
+        return out
+
+    def visit(name: str, v: "gdb.Value", d: int) -> None:
+        t = v.type.strip_typedefs()
+        if t.code == gdb.TYPE_CODE_PTR:
+            out.append((name, str(v.type), int(v) & MASK64))
+        elif t.code in (gdb.TYPE_CODE_REF, getattr(gdb, "TYPE_CODE_RVALUE_REF", -1)):
+            try:
+                out.append((name, str(v.type), int(v.referenced_value().address) & MASK64))
+            except (gdb.error, gdb.MemoryError):
+                pass
+        elif t.code == gdb.TYPE_CODE_STRUCT and d > 0:
+            for field in t.fields():
+                if field.name and not field.is_base_class:
+                    try:
+                        visit(f"{name}.{field.name}", v[field.name], d - 1)
+                    except (gdb.error, gdb.MemoryError):
+                        pass
+
+    seen = set()
+    top = block
+    while block is not None and not (block.is_global or block.is_static):
+        for sym in block:
+            if not (sym.is_variable or sym.is_argument) or sym.name in seen:
+                continue
+            seen.add(sym.name)
+            try:
+                visit(sym.name, sym.value(f), depth)
+            except Exception:
+                continue
+        if block.function:
+            break
+        block = block.superblock
+    if globals_too and top is not None:
+        # globals and file statics of this source file (`handler`, `name`)
+        for scope in (top.static_block, top.global_block):
+            if scope is None:
+                continue
+            for k, sym in enumerate(scope):
+                if k > 400:
+                    break
+                if not sym.is_variable or sym.name in seen:
+                    continue
+                if (top.function is not None and sym.symtab is not None
+                        and sym.symtab.filename != top.function.symtab.filename):
+                    continue
+                seen.add(sym.name)
+                try:
+                    visit(sym.name, sym.value(), 0)
+                except Exception:
+                    continue
+    return out
+
+
+def pointer_locals(f: "gdb.Frame") -> List[dict]:
+    line = source_line(f) or ""
+    used = set(re.findall(r"[A-Za-z_]\w*", line))
+    out = []
+    for name, typ, addr in _pointer_values(f):
+        parts = name.split(".")
+        out.append({"name": name, "type": typ, "value": addr,
+                    "used_at_crash": all(p in used for p in parts), **classify(addr)})
+    return out
+
+
+def stack_arrays(f: "gdb.Frame") -> List[dict]:
+    """Local arrays in a frame: name, address, size."""
+    out = []
+    try:
+        block = f.block()
+    except RuntimeError:
+        return out
+    while block is not None and not (block.is_global or block.is_static):
+        for sym in block:
+            if not sym.is_variable:
+                continue
+            try:
+                v = sym.value(f)
+            except Exception:
+                continue
+            if v.type.strip_typedefs().code == gdb.TYPE_CODE_ARRAY and v.address is not None:
+                out.append({"name": sym.name, "addr": int(v.address) & MASK64,
+                            "size": v.type.sizeof, "type": str(v.type)})
+        if block.function:
+            break
+        block = block.superblock
+    return out
+
+
+# --------------------------------------------------------- re-execution
+
+class _WriteWatch(gdb.Breakpoint):
+    def __init__(self, addr: int, sink: List[dict], record: bool = True):
+        super().__init__(f"*(unsigned long *){addr:#x}", gdb.BP_WATCHPOINT, gdb.WP_WRITE,
+                         internal=True)
+        self.silent = True
+        self.addr = addr
+        self.sink = sink
+        self.record = record
+        self.prev = self._value()
+
+    def _value(self) -> Optional[int]:
+        try:
+            return struct.unpack("<Q", gp._read(self.addr, 8))[0]
+        except Exception:
+            return None
+
+    def stop(self):
+        if not self.record:
+            return False
+        new = self._value()
+        frames = stack(12)
+        user = first_user(frames)
+        via_ptrs = []
+        if user is not None:
+            try:
+                via_ptrs = [{"name": n, "value": v} for n, _, v in _pointer_values(user)]
+            except Exception:
+                pass
+        pc = frames[0].pc() if frames else None
+        insn = _writer_insn(pc) if pc is not None and (user is None or user.name() is None) else None
+        self.sink.append({
+            "insn": {"addr": insn[0], "asm": insn[1]} if insn else None,
+            "via_pointers": via_ptrs,
+            "addr": self.addr,
+            "old": self.prev,
+            "new": new,
+            "after_seq": len(gp.TRACKER.events),
+            "pc": frames[0].pc() if frames else None,
+            "via": frames[0].name() if frames else None,
+            "site": frame_of(user).to_dict() if user else None,
+            "allocator": in_allocator(frames),
+        })
+        self.prev = new
+        return False
+
+
+def _selected_level() -> int:
+    try:
+        return gdb.selected_frame().level()
+    except gdb.error:
+        return 0
+
+
+def _select_level(level: int) -> None:
+    try:
+        f = gdb.newest_frame()
+        for _ in range(level):
+            f = f.older() or f
+        f.select()
+    except gdb.error:
+        pass
+
+
+def start_seq_for(addrs: List[int]) -> int:
+    seqs = [a.alloc.seq for x in addrs for a in gp.TRACKER.chunk_history(x)]
+    return min(seqs) if seqs else 0
+
+
+def _insn(addr: int) -> Optional[Tuple[int, str]]:
+    """(length, text) of the instruction at addr."""
+    try:
+        d = gdb.selected_frame().architecture().disassemble(addr)[0]
+        return d["length"], d["asm"]
+    except (gdb.error, gdb.MemoryError, IndexError):
+        return None
+
+
+def _insn_before(addr: int, prefer: str = "") -> Optional[Tuple[int, str]]:
+    """(address, text) of the instruction that ends exactly at addr.
+
+    x86 cannot be decoded backwards for sure: several start bytes can give an
+    instruction ending at addr. Take the one matching `prefer` (a regex), else
+    the longest."""
+    arch = gdb.selected_frame().architecture().name()
+    backs = [4] if "aarch64" in arch else range(2, 16)
+    found = []
+    for back in backs:
+        got = _insn(addr - back)
+        if got and got[0] == back and "(bad)" not in got[1]:
+            found.append((addr - back, got[1]))
+    if prefer:
+        hits = [f for f in found if re.search(prefer, f[1])]
+        if hits:
+            return hits[-1]
+    return found[-1] if found else None
+
+
+def indirect_call() -> Optional[dict]:
+    """When the program counter is wild, find the call that jumped there and the
+    memory slot the function pointer was loaded from (`call *0x...(%rip)`)."""
+    pc = int(gdb.parse_and_eval("$pc")) & MASK64
+    if readable(pc):
+        return None
+    arch = gdb.selected_frame().architecture().name()
+    try:
+        if "aarch64" in arch:
+            ret = int(gdb.parse_and_eval("$x30")) & MASK64
+        else:
+            ret = struct.unpack("<Q", gp._read(int(gdb.parse_and_eval("$sp")) & MASK64, 8))[0]
+    except Exception:
+        return None
+    if not readable(ret):
+        return None
+    before = _insn_before(ret, prefer=r"\b(call|blr|br)\b")
+    if not before or not re.search(r"\b(call|blr|br)\b", before[1]):
+        return None
+    site, asm = before
+    out = {"call_site": site, "insn": asm, "slot": None}
+    m = re.search(r"#\s*(0x[0-9a-f]+)", asm)  # rip-relative: GDB prints the target
+    if m:
+        out["slot"] = int(m.group(1), 16)
+    else:  # call *0x10(%rax) / call QWORD PTR [rax+0x10]: try current register values
+        m = re.search(r"\*(-?0x[0-9a-f]+)?\(%(\w+)\)", asm) or \
+            re.search(r"\[(\w+)(?:\s*([+-])\s*(0x[0-9a-f]+))?\]", asm)
+        try:
+            if m and m.re.pattern.startswith("\\*"):
+                base = int(gdb.parse_and_eval(f"${m.group(2)}")) & MASK64
+                slot = base + int(m.group(1) or "0", 16)
+            elif m:
+                base = int(gdb.parse_and_eval(f"${m.group(1)}")) & MASK64
+                off = int(m.group(3), 16) if m.group(3) else 0
+                slot = base + (off if m.group(2) != "-" else -off)
+            else:
+                slot = None
+            if slot is not None and struct.unpack("<Q", gp._read(slot, 8))[0] & MASK64 == pc:
+                out["slot"] = slot
+        except Exception:
+            pass
+    return out
+
+
+def section_of(addr: int) -> Optional[str]:
+    """ELF section name (".bss", ".data") of an address in the program."""
+    try:
+        text = gdb.execute("maint info sections", to_string=True)
+    except gdb.error:
+        return None
+    for m in re.finditer(r"0x([0-9a-f]+)->0x([0-9a-f]+) at 0x[0-9a-f]+: (\S+)", text):
+        if int(m.group(1), 16) <= addr < int(m.group(2), 16):
+            return m.group(3)
+    return None
+
+
+def _writer_insn(pc: int) -> Optional[Tuple[int, str]]:
+    """The instruction that made a watchpoint fire: the one at pc while a rep
+    string op is still running, else the one just before pc."""
+    here = _insn(pc)
+    if here and here[1].lstrip().startswith("rep"):
+        return pc, here[1]
+    return _insn_before(pc, prefer=r"\bmov|stos|movs|\bstr|\bstp|push|\(|\[")
+
+
+def _launch_to_entry() -> None:
+    """Re-run the program and stop at its first instruction (output hidden)."""
+    if gp.LAUNCHER is not None:
+        gp.LAUNCHER.mute = True
+        try:
+            with gp.quiet():
+                gp.LAUNCHER.start()
+        finally:
+            gp.LAUNCHER.mute = False
+        return
+    tty = gdb.parameter("inferior-tty") or ""
+    gdb.execute("set inferior-tty /dev/null", to_string=True)
+    try:
+        with gp.quiet():
+            gdb.execute("starti", to_string=True)
+    finally:
+        gdb.execute(f"set inferior-tty {tty}" if tty else "set inferior-tty", to_string=True)
+
+
+SW_BUDGET = float(os.environ.get("WHYDBG_SW_BUDGET", "240"))  # seconds for a whole-run software watchpoint (qemu-user)
+
+
+def rerun_and_watch(addrs: List[int], start_seq: int, start_func: Optional[str] = None) -> dict:
+    """Re-run from the start, stop after heap event #start_seq (or on entry to
+    start_func, for stack memory), then watch addrs until the end."""
+    if not gp._BREAKPOINTS:
+        raise gdb.GdbError("whydbg: tracking is off; use `why track on` before `run`")
+    if start_seq <= 0 and not start_func:
+        start_func = "@entry"  # not heap memory: watch it from the first instruction
+    addrs = list(dict.fromkeys(a & ~7 for a in addrs))[:MAX_WATCH]
+    if gp.LAUNCHER is not None and not start_func:  # qemu-user: no hardware watchpoints
+        return _rerun_stepped(addrs, start_seq)
+    guards: List[int] = []
+    if "aarch64" in gdb.selected_frame().architecture().name():
+        # AArch64 Linux reports the start of a wide store (stp q, dc zva), which
+        # can lie outside an 8-byte watch. GDB then cannot match the hit and
+        # re-executes the store forever. Watch the whole 32-byte block, record
+        # only the target word.
+        addrs = addrs[:1]
+        block = addrs[0] & ~31 if addrs else 0
+        guards = [block + 8 * k for k in range(4) if addrs and block + 8 * k != addrs[0]]
+    level = _selected_level()
+    gp.note("re-running with watchpoints on " + ", ".join(f"0x{a:x}" for a in addrs))
+    confirm = gdb.parameter("confirm")
+    gdb.execute("set confirm off")
+    writes: List[dict] = []
+    watches: List[_WriteWatch] = []
+    interrupted = False
+    hw_param = gdb.parameter("can-use-hw-watchpoints")
+    # A watched re-run can be much slower than real time: keep alarm()
+    # timeouts (common in CTF binaries) from killing the program.
+    gdb.execute("handle SIGALRM nostop noprint nopass", to_string=True)
+    try:
+        gp.TRACKER.clear()
+        gp._reset_inflight()
+        if start_func == "@entry":
+            _launch_to_entry()
+            if gp.LAUNCHER is not None:
+                gdb.execute("set can-use-hw-watchpoints 0", to_string=True)
+                guards = []
+                gp.note("no hardware watchpoints under qemu: single-stepping the whole run "
+                        f"(up to {SW_BUDGET:.0f}s)")
+        elif start_func:
+            entry = gdb.Breakpoint(start_func, internal=True, temporary=True)
+            entry.silent = True
+            with gp.quiet():
+                gp.launch()
+            if entry.is_valid():
+                entry.delete()
+            if gp.LAUNCHER is not None:
+                gdb.execute("set can-use-hw-watchpoints 0", to_string=True)
+                guards = []
+        else:
+            gp.STOP_AT_SEQ = start_seq
+            with gp.quiet():
+                gp.launch()
+            gp.STOP_AT_SEQ = None
+            if len(gp.TRACKER.events) != start_seq:
+                return {"ok": False, "error": "re-run diverged before the allocation "
+                                              f"#{start_seq} (program not deterministic?)"}
+        watches = [_WriteWatch(a, writes) for a in addrs] + \
+                  [_WriteWatch(g, writes, record=False) for g in guards]
+        try:
+            sw = gp.LAUNCHER is not None and start_func is not None
+            stalled = _continue_with_budget(SW_BUDGET if sw else (HW_BUDGET if guards else None))
+            if stalled and sw:
+                interrupted = True
+            elif stalled:
+                # A wide store GDB cannot match to the watchpoint makes it
+                # re-execute the store forever: use the exact, slower way.
+                for w in watches:
+                    if w.is_valid():
+                        w.delete()
+                watches = []
+                gp.STOP_AT_SEQ = None
+                gdb.execute(f"set confirm {'on' if confirm else 'off'}")
+                return _rerun_stepped(addrs, start_seq, reason="hardware watchpoints stalled")
+        except gdb.error as e:
+            if "watchpoint" not in str(e).lower():
+                raise
+            # No usable debug registers (some VMs): fall back to slow software watchpoints.
+            for w in watches:
+                w.delete()
+            gdb.execute("set can-use-hw-watchpoints 0")
+            watches = [_WriteWatch(a, writes) for a in addrs]  # software: exact, no guards
+            with gp.quiet():
+                gdb.execute("continue", to_string=True)
+    finally:
+        gp.STOP_AT_SEQ = None
+        for w in watches:
+            if w.is_valid():
+                w.delete()
+        gdb.execute(f"set confirm {'on' if confirm else 'off'}")
+        gdb.execute(f"set can-use-hw-watchpoints {hw_param}", to_string=True)
+        gdb.execute("handle SIGALRM nostop noprint pass", to_string=True)
+        _select_level(level)
+    out = {"ok": True, "watched": addrs, "writes": writes, "stopped": signal_info()}
+    if interrupted:
+        out["note"] = f"stopped watching after {SW_BUDGET:.0f}s; writes up to then"
+    return out
+
+
+HW_BUDGET = 8.0  # seconds a hardware-watchpoint re-run may take before whydbg gives up on it
+
+
+def _continue_with_budget(budget: Optional[float]) -> bool:
+    """`continue`; after budget seconds interrupt the program. True when interrupted."""
+    import signal as _signal
+    import threading
+    # Native: SIGINT the program. qemu-user dies on SIGINT, so interrupt GDB
+    # itself instead: it sends the remote stub a break, like Ctrl-C.
+    pid = os.getpid() if gp.LAUNCHER is not None else gdb.selected_inferior().pid
+    fired = [False]
+
+    def interrupt() -> None:
+        fired[0] = True
+        try:
+            os.kill(pid, _signal.SIGINT)
+        except OSError:
+            pass
+
+    timer = threading.Timer(budget, interrupt) if budget and pid > 0 else None
+    if timer:
+        timer.daemon = True
+        timer.start()
+    try:
+        with gp.quiet():
+            gdb.execute("continue", to_string=True)
+    finally:
+        if timer:
+            timer.cancel()
+    return fired[0] and gp.LAST_SIGNAL not in gp.CRASH_SIGNALS
+
+
+def _restart_to(seq: Optional[int]) -> bool:
+    """Re-run from the start; stop after heap event #seq (None: run to the end)."""
+    gp.TRACKER.clear()
+    gp._reset_inflight()
+    gp.STOP_AT_SEQ = seq
+    try:
+        with gp.quiet():
+            gp.launch()
+    finally:
+        gp.STOP_AT_SEQ = None
+    return seq is None or len(gp.TRACKER.events) == seq
+
+
+def _rerun_stepped(addrs: List[int], start_seq: int, reason: str = "") -> dict:
+    """Watchpoints without debug registers, in two passes.
+
+    1. Re-run once, reading the watched words at every heap event, to find
+       the event intervals in which they changed.
+    2. Re-run each such interval alone under software watchpoints (GDB
+       single-steps), which keeps single-stepping short."""
+    level = _selected_level()
+    gp.note("re-running to find when " + ", ".join(f"0x{a:x}" for a in addrs)
+            + f" changed ({reason or 'no hardware watchpoints on this target'})")
+    writes: List[dict] = []
+    hw = gdb.parameter("can-use-hw-watchpoints")
+    at_end = False
+    threads = [0]
+
+    def on_thread(_event) -> None:
+        threads[0] += 1
+
+    try:
+        gp.PROBES[:] = addrs
+        gp.PROBE_LOG.clear()
+        gdb.events.new_thread.connect(on_thread)
+        try:
+            _restart_to(None)
+        finally:
+            gdb.events.new_thread.disconnect(on_thread)
+        final = {}
+        for a in addrs:
+            try:
+                final[a] = struct.unpack("<Q", gp._read(a, 8))[0]
+            except Exception:
+                final[a] = None
+        gp.PROBES[:] = []
+        points = [(seq, v) for seq, v in gp.PROBE_LOG if seq >= start_seq] + [(None, final)]
+        intervals = [(s0, s1) for (s0, v0), (s1, v1) in zip(points, points[1:]) if v0 != v1]
+        if threads[0] > 1:
+            # Single-stepping a multi-threaded program through qemu's gdbstub
+            # can stall; report the intervals without exact instructions.
+            gp.note(f"{len(intervals)} interval(s) changed them; the program is "
+                  "multi-threaded, so not stepping through them under qemu")
+            return {"ok": True, "watched": addrs, "writes": [], "stopped": signal_info(),
+                    "mode": "probed", "intervals": [[a, b] for a, b in intervals]}
+        gp.note(f"{len(intervals)} interval(s) changed them; stepping through each")
+        gdb.execute("set can-use-hw-watchpoints 0", to_string=True)
+        for s0, s1 in intervals[:6]:
+            if not _restart_to(s0):
+                return {"ok": False, "error": f"re-run diverged before event #{s0}"}
+            watches = [_WriteWatch(a, writes) for a in addrs]
+            gp.STOP_AT_SEQ = s1
+            try:
+                with gp.quiet():
+                    gdb.execute("continue", to_string=True)
+            finally:
+                gp.STOP_AT_SEQ = None
+                for w in watches:
+                    if w.is_valid():
+                        w.delete()
+            at_end = s1 is None
+        if not at_end:
+            _restart_to(None)
+    finally:
+        gp.PROBES[:] = []
+        gdb.execute(f"set can-use-hw-watchpoints {hw}", to_string=True)
+        _select_level(level)
+    return {"ok": True, "watched": addrs, "writes": writes, "stopped": signal_info(),
+            "mode": "stepped", "intervals": len(intervals)}
+
+
+def who_wrote(addr: int) -> dict:
+    start = start_seq_for([addr])
+    if not start:
+        return {"addr": addr, "ok": False,
+                "error": "no tracked heap allocation covers this address"}
+    res = rerun_and_watch([addr], start)
+    res["addr"] = addr
+    if res.get("ok"):
+        user_writes = [w for w in res["writes"] if not w["allocator"]]
+        res["last_write"] = (user_writes or res["writes"] or [None])[-1]
+    return res
+
+
+# ------------------------------------------------------------- reporting
+
+def _ev(seq: Optional[int]) -> Optional[dict]:
+    e = gp.TRACKER.event(seq) if seq else None
+    return e.to_dict() if e else None
+
+
+def _site(d: Optional[dict]) -> str:
+    if not d:
+        return "??"
+    if d.get("file"):
+        return f"{d.get('func') or '??'} ({os.path.basename(d['file'])}:{d['line']})"
+    return f"{d.get('func') or '??'} (0x{d['pc']:x})"
+
+
+def _ascii(v: Optional[int]) -> str:
+    """' ("d and c")' when a 64-bit value is mostly printable text, else ''."""
+    if v is None:
+        return ""
+    b = v.to_bytes(8, "little").rstrip(b"\0")
+    if len(b) >= 4 and all(32 <= c < 127 for c in b):
+        return f' ("{b.decode()}")'
+    return ""
+
+
+def _alloc_steps(allocs: List[Allocation]) -> List[dict]:
+    steps = []
+    for a in allocs:
+        steps.append({"order": a.alloc.seq, "kind": a.alloc.kind, "seq": a.alloc.seq,
+                      "addr": a.addr, "size": a.size,
+                      "site": a.alloc.frames[0].to_dict() if a.alloc.frames else None})
+        if a.free:
+            steps.append({"order": a.free.seq, "kind": a.free.kind, "seq": a.free.seq,
+                          "addr": a.addr,
+                          "site": a.free.frames[0].to_dict() if a.free.frames else None})
+    return steps
+
+
+def ensure_tracked() -> bool:
+    """If the crash happened without heap tracking, re-run once with it on.
+
+    Returns True when a re-run happened. Needs a restartable target and a
+    deterministic program."""
+    if gp.TRACKER.events or not gp.can_restart() or not gp.is_live():
+        return False
+    gp.track_on()
+    if gp._BREAKPOINTS and all(getattr(b, "pending", False) for b in gp._BREAKPOINTS):
+        return False  # no malloc/free symbols (static, stripped): nothing to track
+    gp.note("crashed without heap tracking: re-running with it on")
+    gp.TRACKER.clear()
+    gp._reset_inflight()
+    with gp.quiet():
+        gp.launch()
+    return True
+
+
+def size_field_issues(h: heapmod.Heap) -> List[heapmod.HeapIssue]:
+    """Compare each live tracked block's chunk header with what malloc gave it."""
+    out = []
+    for a in gp.TRACKER.allocations:
+        if not a.live or not h.start <= a.chunk_addr < h.end:
+            continue
+        try:
+            raw = heapmod.u64(gp._read(a.chunk_addr + 8, 8))
+        except Exception:
+            continue
+        size = raw & ~heapmod.SIZE_BITS
+        bad_flags = raw & heapmod.NON_MAIN_ARENA and not gp.connection_type() == "remote"
+        # malloc may hand out a chunk up to MINSIZE (0x20) bigger than asked
+        # for, when the leftover would be too small to split off.
+        if size < a.chunk_size or size >= a.chunk_size + 0x20 or size % 16 or bad_flags:
+            out.append(heapmod.HeapIssue(
+                a.chunk_addr, f"corrupt chunk size field 0x{raw:x} (block #{a.alloc.seq} "
+                              f"needs 0x{a.chunk_size:x})"))
+    return out
+
+
+def explain_crash(rerun: bool = True) -> dict:
+    if not signal_info():
+        raise gdb.GdbError("whydbg: the program is not stopped by a signal")
+    retracked = ensure_tracked() if rerun else False
+    sig = signal_info()
+    if not sig:
+        raise gdb.GdbError("whydbg: re-running with heap tracking did not crash the same way "
+                           "(program not deterministic?)")
+    frames = stack()
+    user = first_user(frames)
+    crashed_in_alloc = in_allocator(frames)
+    undone = gp.TRACKER.undo_last_free() if crashed_in_alloc else None
+    smash = next((f for f in frames if f.name() == "__stack_chk_fail"), None)
+    report: dict = {
+        "signal": sig,
+        "pc": int(gdb.parse_and_eval("$pc")) & MASK64,
+        "crash_site": frame_of(user).to_dict() if user else None,
+        "crash_line": source_line(user) if user else None,
+        "backtrace": [frame_of(f).to_dict() for f in frames[:10]],
+        "abort_message": abort_message(frames),
+        "crashed_in_allocator": crashed_in_alloc,
+        "unfinished_free": undone.to_dict() if undone else None,
+        "bad_values": [],
+        "pointers": pointer_locals(user) if user else [],
+        "heap_issues": [],
+        "anomalies": list(gp.TRACKER.anomalies),
+        "suspect_locations": [],
+        "stack_arrays": stack_arrays(user) if (smash and user) else [],
+        "rerun": None,
+        "retracked": retracked,
+        "fault_addr_guess": guess_fault_addr(sig),
+        "target": gp.connection_type(),
+    }
+    try:
+        h = gp.current_heap()
+    except gdb.GdbError:
+        h = None
+
+    values = bad_values(sig)
+    for p in report["pointers"]:  # an invalid pointer the crash line used
+        if (p["used_at_crash"] and p["status"] == "untracked" and p["value"] >= 0x10000
+                and not readable(p["value"])):
+            values.append((p["value"], f"pointer `{p['name']}`"))
+    locs: Dict[int, str] = {}
+    call = indirect_call() if sig.get("signo") in (4, 7, 11) else None
+    report["indirect_call"] = call
+    if call and call.get("slot") is not None:
+        locs[call["slot"]] = (f"function pointer called at 0x{call['call_site']:x} "
+                              f"({section_of(call['slot']) or 'memory'})")
+    for v, why in values:
+        report["bad_values"].append({"value": v, "source": why})
+        if h is not None:
+            for x in find_in_heap(h, v):
+                locs.setdefault(x, f"holds the bad {why} value 0x{v:x}")
+    if h is not None:
+        tracked = size_field_issues(h)
+        # A walk past a corrupted header reads garbage: keep only walker issues
+        # before the first header the tracker already knows is wrong.
+        first_bad = min((i.addr for i in tracked), default=None)
+        issues = tracked + [i for i in h.issues
+                            if (first_bad is None or i.addr < first_bad)
+                            and all(i.addr != j.addr for j in tracked)]
+        report["heap_issues"] = [i.to_dict() for i in issues]
+        for i in issues:
+            if "corrupt chunk size" in i.message:
+                locs.setdefault(i.addr + 8, "chunk size field was overwritten")
+            elif "fd overwrite" in i.message:
+                locs.setdefault(i.addr + 16, "free-list pointer was overwritten")
+    report["suspect_locations"] = [{"addr": a, "reason": r} for a, r in locs.items()]
+
+    can = gp.can_restart() and gp.is_live()
+    if rerun and smash and user and report["stack_arrays"] and can:
+        # The first write past the end of a local array is the overflow.
+        arr = max(report["stack_arrays"], key=lambda x: x["size"])
+        end = arr["addr"] + arr["size"]
+        report["suspect_locations"].append({"addr": end, "reason": f"just past `{arr['name']}`"})
+        report["rerun"] = rerun_and_watch([end], 0, start_func=user.name())
+    elif rerun and locs:
+        if can:
+            targets = list(locs)[:MAX_WATCH]
+            report["rerun"] = rerun_and_watch(targets, start_seq_for(targets))
+        else:
+            report["rerun"] = {"ok": False, "error": "cannot re-run this target (core dump?): "
+                                                    "showing what the memory says now"}
+    if report["rerun"] is not None and crashed_in_alloc:
+        gp.TRACKER.undo_last_free()  # the re-run crashed inside the same free()
+    report["verdict"], report["chain"] = _verdict(report, h)
+    if rerun:  # the crash hint's quick look (no re-run) is not worth reusing
+        gp.LAST_REPORT = (gp.STOP_ID, report)
+    return report
+
+
+def _fsite(frames) -> str:
+    return _site(frames[0].to_dict() if frames else None)
+
+
+def _verdict(r: dict, h: Optional[heapmod.Heap] = None) -> Tuple[dict, List[dict]]:
+    writes = (r.get("rerun") or {}).get("writes", [])
+    user_writes = [w for w in writes if not w["allocator"]]
+    crash = {"order": 1e18, "kind": "crash", "signal": r["signal"]["name"],
+             "site": r["crash_site"], "line": r["crash_line"]}
+    write_steps = [{"order": w["after_seq"] + 0.5, "kind": "write", "addr": w["addr"],
+                    "old": w["old"], "new": w["new"], "via": w["via"], "site": w["site"]}
+                   for w in user_writes]
+    abort = f"; glibc then aborted: \"{r['abort_message']}\"" if r["abort_message"] else ""
+
+    def done(kind: str, text: str, steps: List[dict], **extra) -> Tuple[dict, List[dict]]:
+        steps = steps + [crash]
+        steps.sort(key=lambda x: x["order"])
+        return {"kind": kind, "text": text, **extra}, steps
+
+    # A. stack canary
+    if any(f.get("func") == "__stack_chk_fail" for f in r["backtrace"]):
+        arrays = r.get("stack_arrays") or []
+        arr = max(arrays, key=lambda x: x["size"]) if arrays else None
+        text = f"stack buffer overflow in {_site(r['crash_site'])}"
+        if arr:
+            text += f": a write ran past the local array `{arr['name']}` ({arr['size']} bytes)"
+        if write_steps:
+            text += f", first at {_site(write_steps[0]['site'])}"
+        text += ", over the stack canary; the stack protector aborted on return"
+        return done("stack-buffer-overflow", text, write_steps[:1])
+
+    # B. double free seen by the tracker
+    for a in r["anomalies"]:
+        if a["kind"] == "double-free":
+            first = gp.TRACKER.event(a["related"][0])
+            allocs = [x for x in gp.TRACKER.allocations if x.alloc is first]
+            ev = gp.TRACKER.event(a["seq"])
+            steps = _alloc_steps(allocs) + [{
+                "order": a["seq"], "kind": "free", "seq": a["seq"], "addr": a["addr"],
+                "site": ev.frames[0].to_dict() if ev and ev.frames else None}]
+            freed = allocs[0].free if allocs else None
+            text = (f"double free: 0x{a['addr']:x} was freed at {_fsite(ev.frames if ev else [])} "
+                    f"but had already been freed at {_fsite(freed.frames if freed else [])}")
+            return done("double-free", text, steps)
+
+    # C1. the bad value was read out of freed memory
+    for loc in r["suspect_locations"]:
+        if not loc["reason"].startswith("holds the bad"):
+            continue
+        hist = gp.TRACKER.chunk_history(loc["addr"])
+        if hist and gp.TRACKER.current(loc["addr"]) is None and hist[-1].free is not None:
+            a = hist[-1]
+            meta = any(w["allocator"] and w["addr"] == loc["addr"] & ~7 for w in writes)
+            src = next((b["source"] for b in r["bad_values"]), "value")
+            text = (f"use-after-free: the {src} came from the block allocated at "
+                    f"{_fsite(a.alloc.frames)} (offset +{loc['addr'] - a.addr}), read after it was "
+                    f"freed at {_fsite(a.free.frames)}"
+                    + ("; free() had overwritten it with allocator metadata" if meta else "")
+                    + f"; crashed at {_site(r['crash_site'])}")
+            return done("use-after-free", text, _alloc_steps([a]))
+
+    # C2. free() of a pointer malloc never returned
+    last = gp.TRACKER.events[-1] if gp.TRACKER.events else None
+    for a in r["anomalies"]:
+        if a["kind"] != "invalid-free" or last is None or a["seq"] != last.seq:
+            continue
+        addr = a["addr"]
+        inside = [x for x in gp.TRACKER.allocations if x.live and x.addr < addr < x.addr + max(x.size, 1)]
+        sp = int(gdb.parse_and_eval("$sp")) & MASK64
+        if inside:
+            x = inside[-1]
+            what = (f"{addr - x.addr} bytes into the {x.size}-byte block allocated at "
+                    f"{_fsite(x.alloc.frames)} (free needs 0x{x.addr:x})")
+        elif abs(addr - sp) < (8 << 20):
+            what = "a stack address, not heap memory"
+        else:
+            what = "not an address malloc returned"
+        text = f"invalid free: free(0x{addr:x}) at {_fsite(last.frames)}: the pointer is {what}"
+        return done("invalid-free", text, _alloc_steps(inside[-1:]) if inside else [])
+
+    def overflow_from(w: dict) -> Optional[Tuple[dict, Allocation]]:
+        """A pointer in the writing frame points into a block that ends before the write."""
+        best = None
+        for vp in w.get("via_pointers") or []:
+            for b in gp.TRACKER.history(vp["value"]):
+                end = b.addr + b.size
+                if end <= w["addr"] < end + 0x1000 and (best is None or end > best[1].addr + best[1].size):
+                    best = (vp, b)
+        # the writer holds a pointer to a live block that covers the write: it is
+        # filling its own block, not overflowing another
+        own = [a for vp in w.get("via_pointers") or [] for a in gp.TRACKER.history(vp["value"])
+               if a.live and a.addr <= w["addr"] < a.addr + a.size]
+        return None if own else best
+
+    def overflow_verdict() -> Optional[Tuple[dict, List[dict]]]:
+        meta = [w for w in user_writes
+                if any("overwritten" in x["reason"] and (x["addr"] & ~7) == w["addr"]
+                       for x in r["suspect_locations"])]
+        cands = [(w, overflow_from(w)) for w in user_writes]
+        cands = [(w, o) for w, o in cands if o]
+        if not meta and not cands:
+            return None
+        if cands:
+            w, (vp, owner) = cands[0]
+        else:
+            w = meta[0]
+            owners = [a for a in gp.TRACKER.allocations if a.addr < w["addr"] and a.live]
+            owner = max(owners, key=lambda a: a.addr) if owners else None
+            vp = None
+        into = ("the next chunk's header" if any(m is w for m in meta) else "the next block")
+        text = (f"heap overflow: {_site(w['site'])} wrote past the end of "
+                + (f"the {owner.size}-byte block from {_fsite(owner.alloc.frames)}" if owner else "a heap block")
+                + (f" (through `{vp['name']}`)" if vp else "")
+                + f" into {into} (0x{w['addr']:x}, now 0x{w['new']:x}{_ascii(w['new'])})" + abort)
+        return done("heap-overflow", text, (_alloc_steps([owner]) if owner else []) + [
+            s for s in write_steps if s["addr"] == w["addr"]][:2])
+
+    # D. crashed inside malloc/free, or user code wrote a chunk header:
+    # corrupted allocator state is the cause, whatever pointer died later
+    meta_hit = any(any("overwritten" in x["reason"] and (x["addr"] & ~7) == w["addr"]
+                       for x in r["suspect_locations"]) for w in user_writes)
+    if r.get("crashed_in_allocator") or meta_hit:
+        v = overflow_verdict()
+        if v:
+            return v
+
+    # E. a stale pointer used at the crash line
+    stale = [p for p in r["pointers"] if p["used_at_crash"] and p["status"] in ("dangling", "reused")]
+    if stale and not r.get("crashed_in_allocator"):
+        p = stale[0]
+        allocs = gp.TRACKER.history(p["value"])
+        # the block the pointer came from: the last one freed before the reuse
+        # (older blocks at this address, e.g. stdio buffers, are not the story)
+        freed = [a for a in allocs if a.free is not None]
+        if freed:
+            allocs = allocs[allocs.index(freed[-1]):]
+        steps = _alloc_steps(allocs) + [x for x in write_steps if any(a.contains(x["addr"]) for a in allocs)]
+        first = allocs[0]
+        parts = [f"use-after-free: `{p['name']}` points to memory allocated at {_fsite(first.alloc.frames)}"]
+        if first.free:
+            verb = "moved away by realloc" if first.free.kind == "realloc" else "freed"
+            parts.append(f"{verb} at {_fsite(first.free.frames)}")
+        if p["status"] == "reused":
+            reuse = gp.TRACKER.event(p["reused_by"])
+            parts.append(f"then reallocated at {_fsite(reuse.frames if reuse else [])}")
+        w = next((x for x in reversed(steps) if x["kind"] == "write"), None)
+        if w:
+            parts.append(f"overwritten with 0x{w['new']:x}{_ascii(w['new'])} at {_site(w['site'])}")
+        parts.append(f"and used at {_site(r['crash_site'])}")
+        return done("use-after-free", ", ".join(parts), steps, pointer=p["name"])
+
+    # F. a write through a stale pointer corrupted a live object
+    for w in user_writes:
+        for vp in w.get("via_pointers") or []:
+            hist = gp.TRACKER.history(vp["value"])
+            if len(hist) < 2 or not any(not a.live for a in hist[:-1]):
+                continue
+            cur = hist[-1]
+            if not cur.contains(w["addr"]) or vp["value"] != hist[0].addr:
+                continue
+            writer = (w["site"] or {}).get("func")
+            if writer and any(f.func == writer for f in cur.alloc.frames):
+                continue  # the new owner writing its own memory
+            old = hist[0]
+            text = (f"use-after-free: {_site(w['site'])} wrote 0x{w['new']:x}{_ascii(w['new'])} "
+                    f"through `{vp['name']}`, which points to the block allocated at "
+                    f"{_fsite(old.alloc.frames)} and freed at {_fsite(old.free.frames if old.free else [])}; "
+                    f"that memory now belongs to the block from {_fsite(cur.alloc.frames)}, "
+                    f"used at {_site(r['crash_site'])}")
+            return done("use-after-free", text, _alloc_steps(hist) + [
+                x for x in write_steps if x["addr"] == w["addr"]], pointer=vp["name"])
+
+    # G. heap overflow outside the allocator
+    v = overflow_verdict()
+    if v:
+        return v
+
+    # G2. a function pointer outside the heap was overwritten (stripped and static
+    # binaries land here): name the instruction that wrote it
+    call = r.get("indirect_call") or {}
+    if call.get("slot") is not None:
+        slot = call["slot"]
+        mine = [w for w in writes if w["addr"] == slot & ~7]
+        where = section_of(slot) or "memory"
+        pc = r["pc"]
+        text = (f"the program called a function pointer at 0x{slot:x} ({where}) from "
+                f"0x{call['call_site']:x}, but it held 0x{pc:x}")
+        steps = []
+        if mine:
+            first, last = mine[0], mine[-1]
+            def at(w):
+                i = w.get("insn")
+                return (f"0x{i['addr']:x} `{' '.join(i['asm'].split())}`" if i
+                        else _site(w["site"]))
+            if len(mine) > 1:
+                text += f"; it was set to 0x{first['new']:x} at {at(first)}"
+            culprits = {(w.get("insn") or {}).get("addr") for w in mine[1:]} or {None}
+            text += (f"; then overwritten {len(mine) - 1} time(s), last at {at(last)}"
+                     if len(mine) > 1 else f"; it was written at {at(last)}")
+            if len(culprits) == 1 and len(mine) > 2:
+                text += " (every overwrite comes from that one instruction)"
+            if last["new"] != pc:
+                text += (f". The values differ between runs (the program uses random data"
+                         f" or the input changed), the writer does not")
+            for w in (mine[:1] + mine[-1:]) if len(mine) > 1 else mine:
+                i = w.get("insn") or {}
+                site = dict(w["site"] or {})
+                if not site.get("func") and i:  # stripped: name the instruction instead
+                    site = {"pc": i["addr"], "func": " ".join(i["asm"].split()[:2]), "file": None}
+                steps.append({"order": w["after_seq"] + 0.5, "kind": "write", "addr": w["addr"],
+                              "old": w["old"], "new": w["new"], "via": w["via"], "site": site})
+        if not (crash.get("site") or {}).get("func"):
+            crash["site"] = {"pc": call["call_site"], "func": " ".join(call["insn"].split()[:2]),
+                             "file": None}
+        elif (r.get("rerun") or {}).get("error"):
+            text += f" (could not re-run to find the writer: {r['rerun']['error']})"
+        return done("control-flow-hijack", text, steps, slot=slot)
+
+    # H. no allocation history (core dump, or tracking failed): read the heap as it is
+    if h is not None and not gp.TRACKER.events:
+        v = _verdict_from_memory(r, h)
+        if v is not None:
+            return done(v["kind"], v["text"], [])
+
+    # I. null pointer
+    fa = r["signal"].get("fault_addr", r.get("fault_addr_guess"))
+    if fa is not None and fa < 0x1000 and r["signal"]["signo"] in (7, 11):
+        nulls = [p["name"] for p in r["pointers"] if p["used_at_crash"] and p["value"] == 0]
+        who = f" (`{nulls[0]}` is NULL)" if nulls else ""
+        return done("null-deref", f"null pointer dereference at {_site(r['crash_site'])}{who}", [])
+
+    text = f"{r['signal']['name']} at {_site(r['crash_site'])}"
+    if r["abort_message"]:
+        text += f": glibc aborted with \"{r['abort_message']}\""
+    if user_writes:
+        text += f"; last write to a suspect location at {_site(user_writes[-1]['site'])}"
+    return done("unknown", text, write_steps)
+
+
+def _data_owner(h: heapmod.Heap, addr: int) -> Optional[heapmod.Chunk]:
+    """The chunk whose user data covers addr (usable size runs 8 bytes into the next header)."""
+    for c in h.chunks:
+        if c.user <= addr < c.addr + c.size + 8 and not c.is_top:
+            return c
+    return None
+
+
+def _verdict_from_memory(r: dict, h: heapmod.Heap) -> Optional[dict]:
+    live_hint = ("" if gp.can_restart() and gp.is_live() else
+                 " Run the program under whydbg (`run`, then `why explain`) to see who wrote it.")
+    # Corrupted chunk header: the chunk just before it overflowed.
+    for i in r["heap_issues"]:
+        if "corrupt chunk size" not in i["message"]:
+            continue
+        prev = [c for c in h.chunks if c.addr + c.size == i["addr"]]
+        raw = int(i["message"].rsplit(" ", 1)[-1], 16)
+        text = (f"heap overflow: the size field of the chunk at 0x{i['addr']:x} holds "
+                f"0x{raw:x}{_ascii(raw)}")
+        if prev:
+            p = prev[0]
+            text += (f", written past the end of the block at 0x{p.user:x} "
+                     f"({p.size - 8} usable bytes) just before it")
+        if r["abort_message"]:
+            text += f"; glibc then aborted: \"{r['abort_message']}\""
+        return {"kind": "heap-overflow", "text": text + "." + live_hint}
+    # Bad value stored inside a heap block that a pointer used at the crash points to.
+    for loc in r["suspect_locations"]:
+        c = _data_owner(h, loc["addr"])
+        if c is None:
+            continue
+        users = [p for p in r["pointers"] if p["used_at_crash"] and c.user <= p["value"] < c.addr + c.size + 8]
+        bad = next((b for b in r["bad_values"]), None)
+        who = f"`{users[0]['name']}`" if users else "a pointer"
+        val = f"0x{bad['value']:x}" if bad else "a bad value"
+        raw = struct.unpack("<Q", gp._read(loc["addr"] & ~7, 8))[0]
+        text = (f"corrupted object: {who} points to the block at 0x{c.user:x}, whose "
+                f"offset +{loc['addr'] - c.user} holds 0x{raw:x}{_ascii(raw)}; the crash used it as "
+                f"{bad['source'] if bad else 'a pointer'} ({val}). The block was overwritten after the "
+                f"object was set up: likely use-after-free (the block was reused) or an overflow.")
+        return {"kind": "memory-corruption", "text": text + live_hint}
+    return None
+
+
+def crash_hint() -> str:
+    """One or two lines printed when the program crashes."""
+    sig = signal_info()
+    name = sig.get("name", "crash")
+    tail = f"{gp.DIM}whydbg ▸ `why explain` finds the write that caused it · `why tui` browses it{gp.RESET}"
+    if not gp.TRACKER.events:
+        return f"{gp.DIM}whydbg ▸ {name}: `why explain` re-runs it with heap tracking and finds out why{gp.RESET}"
+    r = explain_crash(rerun=False)
+    v = r["verdict"]
+    if v["kind"] == "unknown":
+        return tail
+    title = KIND_TITLE.get(v["kind"], v["kind"])
+    return f"{gp.RED}{gp.BOLD}✖ {title}{gp.RESET} {gp.DIM}(probably){gp.RESET}\n{tail}"
+
+
+KIND_TITLE = tl.KIND_TITLE
+
+
+def _width() -> int:
+    try:
+        w = int(gdb.parameter("width") or 0)
+    except Exception:
+        w = 0
+    if w <= 0 or w > 1000:
+        w = shutil.get_terminal_size((100, 24)).columns
+    return max(60, min(w, 110))
+
+
+def _source_context(site: Optional[dict], before: int = 2) -> List[Tuple[int, str]]:
+    if not site or not site.get("file") or not site.get("line"):
+        return []
+    path = site["file"]
+    if not os.path.exists(path):
+        try:
+            sal = gdb.decode_line(f"{path}:{site['line']}")[1][0]
+            path = sal.symtab.fullname()
+        except Exception:
+            return []
+    try:
+        with open(path, errors="replace") as fh:
+            lines = fh.read().splitlines()
+    except OSError:
+        return []
+    n = site["line"]
+    return [(k, lines[k - 1]) for k in range(max(1, n - before), n + 1) if k <= len(lines)]
+
+
+def _story(r: dict) -> List[dict]:
+    return tl.story(r["chain"])
+
+
+def _value(v: Optional[int]) -> str:
+    return tl.value_str(v)
+
+
+def _highlight(line: str) -> str:
+    """Colour a verdict line: `names` cyan, "text" yellow, (file:line) dim."""
+    C = gp
+    line = re.sub(r"`([^`]+)`", lambda m: f"{C.BOLD}{C.CYAN}{m.group(1)}{C.RESET}", line)
+    line = re.sub(r'\("([^"]*)"\)|"([^"]*)"',
+                  lambda m: f'{C.YELLOW}"{m.group(1) if m.group(1) is not None else m.group(2)}"{C.RESET}', line)
+    line = re.sub(r"\(([\w./+-]+:\d+)\)", lambda m: f"{C.DIM}({m.group(1)}){C.RESET}", line)
+    return line
+
+
+def format_report(r: dict, footer: bool = True) -> str:
+    C = gp
+    v = r["verdict"]
+    width = _width()
+    bad = v["kind"] != "unknown"
+    tint = C.RED if bad else C.YELLOW
+    sig = r["signal"]["name"]
+    title = KIND_TITLE.get(v["kind"], v["kind"])
+
+    out = [""]
+    head = f" {'✖' if bad else '?'} {title.upper()} "
+    tail = f" {sig} "
+    out.append(f"{tint}{C.BOLD}{head}{C.RESET}{C.DIM}{'─' * max(2, width - len(head) - len(tail))}{C.RESET}"
+               f"{tint}{tail}{C.RESET}")
+
+    # what the verdict says, minus the "kind:" prefix, wrapped
+    body = tl.verdict_body(v)
+    out.append("")
+    for line in textwrap.wrap(body, width - 4):
+        out.append(f"   {_highlight(line)}")
+
+    # the crashing line, with a little context
+    site = r.get("crash_site")
+    ctx = _source_context(site)
+    if ctx:
+        out.append("")
+        out.append(f"   {C.DIM}{_site(site)}{C.RESET}")
+        nw = len(str(ctx[-1][0]))
+        for n, text in ctx:
+            here = n == site["line"]
+            mark = f"{tint}▶{C.RESET}" if here else " "
+            num = f"{tint}{C.BOLD}{n:>{nw}}{C.RESET}" if here else f"{C.DIM}{n:>{nw}}{C.RESET}"
+            code = f"{C.BOLD}{text.rstrip()}{C.RESET}" if here else f"{C.DIM}{text.rstrip()}{C.RESET}"
+            out.append(f"   {mark} {num} {C.DIM}│{C.RESET} {code[:width + 20]}")
+
+    story = _story(r)
+    if len(story) > 1:
+        out.append("")
+        out.append(f"   {C.BOLD}How it got here{C.RESET}")
+        rows = []
+        for st in story:
+            k = st["kind"]
+            if k == "write":
+                at = f"0x{st['addr']:x}"
+                spans = [("block", b["addr"], b["size"]) for b in story if b.get("size") is not None]
+                spans += [(f"`{x['name']}`", x["addr"], x["size"]) for x in r.get("stack_arrays") or []]
+                for name, base, size in spans:
+                    off = st["addr"] - base
+                    if 0 <= off < max(size, 1):
+                        at = f"{name}+0x{off:x}"
+                        break
+                    if 0 <= off - size < 64:
+                        at = f"{name}+0x{off:x}, past end"
+                        break
+                what = f"{_value(st['new'])} → {at}"
+            elif k == "crash":
+                what = st["signal"]
+            elif st.get("size") is None:
+                what = f"{k}(0x{st['addr']:x})"
+            else:
+                what = f"{k}({st['size']}) → 0x{st['addr']:x}"
+            sdict = st.get("site") or {}
+            where = sdict.get("func") or "??"
+            loc = (f"{os.path.basename(sdict['file'])}:{sdict['line']}" if sdict.get("file")
+                   else (f"0x{sdict['pc']:x}" if sdict.get("pc") else ""))
+            seq = f"#{st['seq']}" if st.get("seq") is not None else ""
+            rows.append((st, seq, st["label"], what, where, loc))
+        w_what = min(max(len(x[3]) for x in rows), 34)
+        w_where = min(max(len(x[4]) for x in rows), 22)
+        colors = {"allocated": C.GREEN, "reused": C.MAGENTA, "freed": C.YELLOW,
+                  "moved": C.YELLOW, "wrote": C.CYAN, "crashed": tint}
+        prev_seq = None
+        total = len(gp.TRACKER.events)
+        for i, (st, seq, label, what, where, loc) in enumerate(rows):
+            last = i == len(rows) - 1
+            at = st.get("seq") if st.get("seq") is not None else (total + 1 if last else None)
+            if at is not None:
+                if prev_seq is not None and at - prev_seq > 1:
+                    gap = at - prev_seq - 1
+                    out.append(f"   {C.DIM}┆   {gap} more heap event{'s' if gap > 1 else ''}{C.RESET}")
+                prev_seq = at
+            dot = f"{tint}✖{C.RESET}" if last else f"{colors.get(label, '')}●{C.RESET}"
+            what = what if len(what) <= w_what else what[: w_what - 1] + "…"
+            out.append(f"   {dot} {colors.get(label, '')}{label:<10}{C.RESET} "
+                       f"{what:<{w_what}}  {where:<{w_where}}  {C.DIM}{loc:<16} {seq}{C.RESET}")
+    rr = r.get("rerun")
+    if rr is not None and not rr.get("ok"):
+        out.append("")
+        out.append(f"   {C.YELLOW}note:{C.RESET} {rr.get('error')}")
+    if footer:
+        out.append("")
+        out.append(f"   {C.DIM}why tui: browse the heap over time  ·  why report out.html: share it{C.RESET}")
+    return "\n".join(out)
+
+
+# ------------------------------------------------------------ object graph
+
+def _short(v: "gdb.Value", n: int = 60) -> str:
+    try:
+        s = str(v)
+    except gdb.error as e:
+        s = f"<{e}>"
+    return s if len(s) <= n else s[: n - 3] + "..."
+
+
+def object_graph(expr: str, depth: int = 3, max_nodes: int = 40) -> dict:
+    root = gdb.parse_and_eval(expr)
+    nodes: Dict[str, dict] = {}
+    edges: List[dict] = []
+    queue: List[Tuple[int, "gdb.Type", int]] = []
+
+    t = root.type.strip_typedefs()
+    if t.code == gdb.TYPE_CODE_PTR:
+        root_id = f"0x{int(root) & MASK64:x}"
+        queue.append((int(root) & MASK64, t.target(), 0))
+    elif root.address is not None:
+        root_id = f"0x{int(root.address) & MASK64:x}"
+        queue.append((int(root.address) & MASK64, root.type, 0))
+    else:
+        raise gdb.GdbError("whydbg: expression has no address and is not a pointer")
+
+    while queue and len(nodes) < max_nodes:
+        addr, typ, d = queue.pop(0)
+        nid = f"0x{addr:x}"
+        if nid in nodes:
+            continue
+        node = {"id": nid, "addr": addr, "type": str(typ), "fields": [], **classify(addr)}
+        nodes[nid] = node
+        if not addr:
+            node["status"] = "null"
+            continue
+        if not readable(addr):
+            node["status"] = "invalid"
+            continue
+        st = typ.strip_typedefs()
+        if st.code not in (gdb.TYPE_CODE_STRUCT, gdb.TYPE_CODE_UNION):
+            continue
+        val = gdb.Value(addr).cast(st.pointer()).dereference()
+        for field in st.fields():
+            if not field.name:
+                continue
+            fv = val[field.name]
+            ft = field.type.strip_typedefs()
+            entry = {"name": field.name, "type": str(field.type), "value": _short(fv)}
+            if ft.code == gdb.TYPE_CODE_PTR:
+                target = int(fv) & MASK64
+                entry["ptr"] = target
+                tgt = ft.target().strip_typedefs()
+                if tgt.code == gdb.TYPE_CODE_FUNC:
+                    entry["code_ptr"] = True
+                    entry["valid"] = bool(target) and gdb.block_for_pc(target) is not None
+                elif target and d + 1 <= depth:
+                    edges.append({"from": nid, "to": f"0x{target:x}", "label": field.name})
+                    queue.append((target, ft.target(), d + 1))
+            node["fields"].append(entry)
+    return {"root": root_id, "expr": expr, "nodes": list(nodes.values()), "edges": edges}
+
+
+# ----------------------------------------------------------- heap summary
+
+def heap_summary(top: int = 10) -> dict:
+    h = gp.current_heap()
+    states: Dict[str, dict] = {}
+    bins: Dict[str, int] = {}
+    for c in h.chunks:
+        s = states.setdefault(c.state, {"count": 0, "bytes": 0})
+        s["count"] += 1
+        s["bytes"] += c.size
+        for b in c.bins:
+            bins[b] = bins.get(b, 0) + 1
+    sites: Dict[str, dict] = {}
+    for a in gp.TRACKER.allocations:
+        if not a.live:
+            continue
+        key = str(a.alloc.frames[0]) if a.alloc.frames else "??"
+        s = sites.setdefault(key, {"site": key, "count": 0, "bytes": 0})
+        s["count"] += 1
+        s["bytes"] += a.size
+    return {
+        "heap": {"start": h.start, "end": h.end, "chunks": len(h.chunks),
+                 "arena_parsed": h.arena_parsed},
+        "states": states,
+        "bins": bins,
+        "top_live_sites": sorted(sites.values(), key=lambda s: -s["bytes"])[:top],
+        "tracked": {"events": len(gp.TRACKER.events),
+                    "live": sum(1 for a in gp.TRACKER.allocations if a.live),
+                    "freed": sum(1 for a in gp.TRACKER.allocations if not a.live)},
+        "issues": [i.to_dict() for i in h.issues],
+        "anomalies": list(gp.TRACKER.anomalies),
+    }
+
+
+# ------------------------------------------------------------ HTML report
+
+def report_data(rerun: bool = True) -> dict:
+    from whydbg import __version__
+    cached = gp.LAST_REPORT
+    if cached and cached[0] == gp.STOP_ID and signal_info():
+        ex = cached[1]  # already explained at this stop: no second re-run
+    else:
+        ex = explain_crash(rerun) if signal_info() else None
+    try:
+        h = gp.current_heap()
+        heap = {"start": h.start, "end": h.end}
+        chunks = [c.to_dict() for c in h.chunks]
+    except gdb.GdbError:
+        heap, chunks = None, []
+    contents = {}
+    for c in chunks[:400]:
+        if c["state"] == "top":
+            continue
+        try:
+            contents[hex(c["addr"])] = gp._read(c["user"], min(48, c["size"] - 8)).hex()
+        except Exception:
+            pass
+    return {
+        "version": __version__,
+        "program": gdb.current_progspace().filename,
+        "heap": heap,
+        "chunks": chunks,
+        "contents": contents,
+        "events": [e.to_dict() for e in gp.TRACKER.events],
+        "explain": ex,
+    }
+
+
+def write_report(path: str, rerun: bool = True) -> str:
+    import json
+    from whydbg.jsonfmt import hex_addrs
+    data = hex_addrs(report_data(rerun))
+    path = os.path.abspath(path)
+    if path.endswith(".json"):  # for `python -m whydbg.tui report.json`
+        with open(path, "w") as fh:
+            json.dump(data, fh, default=str)
+        return path
+    template = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web", "report.html")
+    with open(template) as fh:
+        html = fh.read()
+    blob = json.dumps(data, default=str).replace("</", "<\\/")
+    html = html.replace("/*__WHYDBG_DATA__*/null", blob, 1)
+    with open(path, "w") as fh:
+        fh.write(html)
+    return path

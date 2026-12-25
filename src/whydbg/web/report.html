@@ -1,0 +1,277 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>whydbg report</title>
+<style>
+  :root {
+    --bg: #0f1115; --panel: #171a21; --line: #262b36; --text: #d8dde6; --dim: #8a93a3;
+    --live: #3fb68b; --freed: #d9a441; --crash: #ef5350; --write: #ef5350; --accent: #6ea8fe;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  @media (prefers-color-scheme: light) {
+    :root { --bg: #f6f7f9; --panel: #fff; --line: #e2e5ea; --text: #1d2230; --dim: #667085; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+         font: 14px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  header { padding: 20px 28px 8px; display: flex; align-items: baseline; gap: 14px; flex-wrap: wrap; }
+  header h1 { margin: 0; font-size: 18px; letter-spacing: .02em; }
+  header .prog { font-family: var(--mono); color: var(--dim); }
+  main { padding: 8px 28px 40px; display: grid; gap: 16px; max-width: 1280px; }
+  section { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 16px 18px; }
+  h2 { margin: 0 0 12px; font-size: 12px; text-transform: uppercase; letter-spacing: .08em; color: var(--dim); }
+  .verdict { border-left: 4px solid var(--crash); }
+  .verdict .kind { font-family: var(--mono); color: var(--crash); font-weight: 600; }
+  .verdict p { margin: 6px 0 0; font-size: 15px; }
+  .chain { display: flex; gap: 8px; overflow-x: auto; padding-bottom: 4px; }
+  .step { flex: 0 0 auto; min-width: 150px; border: 1px solid var(--line); border-radius: 8px;
+          padding: 8px 10px; cursor: pointer; background: transparent; color: inherit; text-align: left; font: inherit; }
+  .step:hover, .step.on { border-color: var(--accent); }
+  .step .k { font-family: var(--mono); font-size: 12px; font-weight: 600; }
+  .step .s { font-family: var(--mono); font-size: 12px; color: var(--dim); }
+  .step.malloc .k, .step.calloc .k, .step.realloc .k { color: var(--live); }
+  .step.free .k { color: var(--freed); }
+  .step.write .k, .step.crash .k { color: var(--crash); }
+  .arrow { align-self: center; color: var(--dim); }
+  #map { width: 100%; height: 150px; display: block; }
+  .legend { display: flex; gap: 16px; font-size: 12px; color: var(--dim); margin-top: 6px; }
+  .legend i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 6px; vertical-align: -1px; }
+  .scrub { display: flex; align-items: center; gap: 12px; }
+  .scrub button { font: inherit; background: var(--bg); color: var(--text); border: 1px solid var(--line);
+                  border-radius: 6px; padding: 4px 10px; cursor: pointer; }
+  .track { position: relative; flex: 1; }
+  .track input { width: 100%; }
+  .ticks { position: relative; height: 8px; }
+  .ticks span { position: absolute; top: 0; width: 2px; height: 8px; background: var(--crash); }
+  #now { font-family: var(--mono); font-size: 13px; margin-top: 10px; min-height: 2.6em; }
+  .cols { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+  @media (max-width: 900px) { .cols { grid-template-columns: 1fr; } }
+  table { width: 100%; border-collapse: collapse; font-family: var(--mono); font-size: 12px; }
+  td, th { padding: 4px 8px; border-bottom: 1px solid var(--line); text-align: left; white-space: nowrap; }
+  th { color: var(--dim); font-weight: 500; }
+  tr.cur { background: color-mix(in srgb, var(--accent) 18%, transparent); }
+  tr.future { opacity: .35; }
+  .scroll { max-height: 320px; overflow: auto; }
+  .tag { font-size: 11px; padding: 1px 6px; border-radius: 4px; border: 1px solid var(--line); }
+  .bad { color: var(--crash); }
+  pre { margin: 0; font-family: var(--mono); font-size: 12px; white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<header><h1>whydbg</h1><span class="prog" id="prog"></span></header>
+<main>
+  <section class="verdict" id="verdict"></section>
+  <section><h2>Cause chain</h2><div class="chain" id="chain"></div></section>
+  <section>
+    <h2>Heap over time</h2>
+    <svg id="map" role="img" aria-label="Heap memory map"></svg>
+    <div class="legend">
+      <span><i style="background:var(--live)"></i>allocated</span>
+      <span><i style="background:var(--freed)"></i>freed</span>
+      <span><i style="background:var(--crash)"></i>written by the culprit / crash</span>
+      <span><i style="background:var(--line)"></i>never allocated yet</span>
+    </div>
+    <div class="scrub" style="margin-top:14px">
+      <button id="prev" aria-label="Previous step">&#9664;</button>
+      <button id="play">Play</button>
+      <button id="next" aria-label="Next step">&#9654;</button>
+      <div class="track"><input type="range" id="slider" min="0" value="0"><div class="ticks" id="ticks"></div></div>
+    </div>
+    <div id="now"></div>
+  </section>
+  <div class="cols">
+    <section><h2>Events</h2><div class="scroll"><table id="events"></table></div></section>
+    <section><h2>Crash</h2><div id="crash"></div></section>
+  </div>
+</main>
+<script>
+const DATA = /*__WHYDBG_DATA__*/null;
+
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+const num = (h) => (typeof h === "string" ? parseInt(h, 16) : h);
+const base = (p) => (p || "").split("/").pop();
+const site = (f) => !f ? "??" : f.file ? `${f.func || "??"} (${base(f.file)}:${f.line})` : `${f.func || "??"} (${f.pc})`;
+
+function buildSteps(d) {
+  const steps = d.events.map((e) => ({ order: e.seq, kind: e.kind, seq: e.seq, addr: e.addr,
+    size: e.size, site: e.frames && e.frames[0] }));
+  const ex = d.explain;
+  if (ex && ex.rerun && ex.rerun.writes) {
+    for (const w of ex.rerun.writes) if (!w.allocator)
+      steps.push({ order: w.after_seq + 0.5, kind: "write", addr: w.addr, old: w.old, new: w.new,
+        site: w.site, via: w.via });
+  }
+  if (ex) steps.push({ order: 1e18, kind: "crash", site: ex.crash_site, line: ex.crash_line, signal: ex.signal.name });
+  steps.sort((a, b) => a.order - b.order);
+  return steps;
+}
+
+function chunkOf(step) {
+  // realloc frees are recorded with kind "realloc" and no size
+  const user = num(step.addr);
+  return { addr: user - 16, size: Math.max(32, ((step.size || 0) + 8 + 15) & ~15) };
+}
+
+function render(d) {
+  $("prog").textContent = d.program || "";
+  const ex = d.explain;
+  $("verdict").innerHTML = ex
+    ? `<h2>Why it crashed</h2><span class="kind">${esc(ex.verdict.kind)}</span><p>${esc(ex.verdict.text)}</p>`
+    : `<h2>Status</h2><p>The program is not stopped at a crash. Showing recorded heap activity.</p>`;
+
+  const steps = buildSteps(d);
+  const chain = ex ? ex.chain : [];
+  const chainOrders = new Set(chain.map((s) => (s.kind === "crash" ? 1e18 : s.order)));
+
+  // Stable layout: every chunk that ever existed, in address order.
+  const heapLo = d.heap ? num(d.heap.start) : 0, heapHi = d.heap ? num(d.heap.end) : Infinity;
+  const blocks = new Map();
+  for (const s of steps) {
+    if (!["malloc", "calloc", "realloc"].includes(s.kind) || s.size == null) continue;
+    const c = chunkOf(s);
+    if (c.addr < heapLo || c.addr >= heapHi) continue;
+    const prev = blocks.get(c.addr);
+    const span = Math.max(prev ? prev.span : 0, s.size || 1);
+    if (!prev || prev.size < c.size) blocks.set(c.addr, { ...c, span });
+    else prev.span = span;
+  }
+  const order = [...blocks.values()].sort((a, b) => a.addr - b.addr);
+  let x = 0;
+  const layout = order.map((b, i) => {
+    const gap = i && order[i - 1].addr + order[i - 1].size < b.addr ? 14 : 2;
+    const w = 46 + 16 * Math.log2(b.size / 16);
+    const r = { ...b, x: x + (i ? gap : 0), w };
+    x = r.x + w;
+    return r;
+  });
+
+  const svg = $("map");
+  const H = 150, top = 30, bh = 56;
+  svg.setAttribute("viewBox", `0 0 ${Math.max(x, 400)} ${H}`);
+
+  function stateAt(i) {
+    const st = new Map(), writes = new Set();
+    let crashed = false;
+    for (let k = 0; k <= i; k++) {
+      const s = steps[k];
+      if (s.kind === "write") { writes.add(num(s.addr)); continue; }
+      if (s.kind === "crash") { crashed = true; continue; }
+      const user = num(s.addr);
+      if (!user) continue;
+      if (s.kind === "free" || (s.kind === "realloc" && s.size == null)) {
+        const cur = [...st.values()].find((v) => v.user === user && v.live);
+        if (cur) cur.live = false;
+      } else {
+        const c = chunkOf(s);
+        st.set(c.addr, { user, live: true, seq: s.seq, site: s.site, size: s.size });
+      }
+    }
+    return { st, writes, crashed };
+  }
+
+  function draw(i) {
+    const { st, writes } = stateAt(i);
+    const cur = steps[i];
+    let out = "";
+    for (const b of layout) {
+      const s = st.get(b.addr);
+      // size field + user data. prev_size (first 8 bytes) belongs to the previous block's data.
+      const hit = [...writes].some((a) => a >= b.addr + 8 && a < b.addr + 16 + b.span);
+      const fill = !s ? "var(--line)" : s.live ? "var(--live)" : "var(--freed)";
+      const isCur = cur && cur.addr && chunkOf(cur).addr === b.addr;
+      out += `<g><title>${esc(`0x${b.addr.toString(16)} size 0x${b.size.toString(16)}` +
+        (s ? `\n#${s.seq} ${s.live ? "allocated" : "freed"} by ${site(s.site)}` : "\nnot allocated yet"))}</title>
+        <rect x="${b.x}" y="${top}" width="${b.w}" height="${bh}" rx="4" fill="${fill}"
+          fill-opacity="${s ? 0.85 : 0.5}" stroke="${hit ? "var(--crash)" : isCur ? "var(--accent)" : "none"}"
+          stroke-width="${hit || isCur ? 3 : 0}"/>
+        <text x="${b.x + 4}" y="${top + bh + 16}" font-size="10" fill="var(--dim)" font-family="var(--mono)">${b.addr.toString(16).slice(-5)}</text>
+        <text x="${b.x + 4}" y="${top + 16}" font-size="11" fill="#0f1115" font-family="var(--mono)">${s ? "#" + s.seq : ""}</text>
+        <text x="${b.x + 4}" y="${top + 32}" font-size="10" fill="#0f1115" font-family="var(--mono)">0x${b.size.toString(16)}</text></g>`;
+    }
+    if (cur && cur.kind === "crash")
+      out += `<text x="0" y="16" font-size="12" fill="var(--crash)" font-family="var(--mono)">crash: ${esc(cur.signal)} at ${esc(site(cur.site))}</text>`;
+    svg.innerHTML = out;
+
+    $("now").innerHTML = cur ? describe(cur, i) : "";
+    for (const el of document.querySelectorAll(".step")) el.classList.toggle("on", Number(el.dataset.order) === cur.order);
+    for (const tr of document.querySelectorAll("#events tr[data-i]")) {
+      const k = Number(tr.dataset.i);
+      tr.classList.toggle("cur", k === i);
+      tr.classList.toggle("future", k > i);
+    }
+    const row = document.querySelector(`#events tr[data-i="${i}"]`);
+    const box = row && row.closest(".scroll");
+    if (box && (row.offsetTop < box.scrollTop || row.offsetTop + row.offsetHeight > box.scrollTop + box.clientHeight))
+      box.scrollTop = row.offsetTop - box.clientHeight / 2;
+  }
+
+  function describe(s, i) {
+    const n = `<span class="tag">${i + 1}/${steps.length}</span> `;
+    if (s.kind === "crash") return n + `<span class="bad">crash</span> ${esc(s.signal)} at ${esc(site(s.site))}<br>${esc(s.line || "")}`;
+    if (s.kind === "write") return n + `<span class="bad">write</span> ${esc(s.addr)}: ${esc(s.old)} &rarr; ${esc(s.new)} at ${esc(site(s.site))} via ${esc(s.via)}`;
+    const sz = s.size != null ? `(${s.size})` : "";
+    return n + `#${s.seq} ${esc(s.kind)}${sz} ${esc(s.addr)} at ${esc(site(s.site))}`;
+  }
+
+  // Cause chain cards
+  $("chain").innerHTML = chain.length ? chain.map((s, k) => {
+    const o = s.kind === "crash" ? 1e18 : s.order;
+    const title = s.kind === "crash" ? `crash ${s.signal}` :
+      s.kind === "write" ? `write ${s.new}` : `#${s.seq} ${s.kind}${s.size != null ? "(" + s.size + ")" : ""}`;
+    return (k ? `<span class="arrow">&rarr;</span>` : "") +
+      `<button class="step ${esc(s.kind)}" data-order="${o}"><div class="k">${esc(title)}</div><div class="s">${esc(site(s.site))}</div></button>`;
+  }).join("") : `<span style="color:var(--dim)">No cause chain (no crash analyzed).</span>`;
+
+  // Events table
+  $("events").innerHTML = `<tr><th>step</th><th>event</th><th>addr</th><th>site</th></tr>` + steps.map((s, i) =>
+    `<tr data-i="${i}" class="${chainOrders.has(s.order) ? "bad" : ""}"><td>${i + 1}</td><td>${esc(s.kind)}${s.size != null ? "(" + s.size + ")" : ""}</td>
+     <td>${esc(s.addr || "")}</td><td>${esc(site(s.site))}</td></tr>`).join("");
+
+  // Crash details
+  if (ex) {
+    const bt = (ex.backtrace || []).map((f, k) => `#${k} ${site(f)}`).join("\n");
+    const ptrs = (ex.pointers || []).map((p) =>
+      `${p.name} = ${p.value}  [${p.status}]${p.used_at_crash ? "  used at crash" : ""}`).join("\n");
+    $("crash").innerHTML = `<pre>${esc(ex.signal.name)}${ex.abort_message ? ": " + esc(ex.abort_message) : ""}\n\n` +
+      `${esc(bt)}\n\nPointers in the crashing frame:\n${esc(ptrs || "(none)")}</pre>`;
+  } else {
+    $("crash").innerHTML = `<pre>(not crashed)</pre>`;
+  }
+
+  // Scrubber
+  const slider = $("slider");
+  slider.max = steps.length - 1;
+  $("ticks").innerHTML = steps.map((s, i) => chainOrders.has(s.order)
+    ? `<span style="left:calc(${(100 * i) / Math.max(steps.length - 1, 1)}% - 1px)"></span>` : "").join("");
+  const go = (i) => { i = Math.max(0, Math.min(steps.length - 1, i)); slider.value = i; draw(i); };
+  slider.addEventListener("input", () => draw(Number(slider.value)));
+  $("prev").onclick = () => go(Number(slider.value) - 1);
+  $("next").onclick = () => go(Number(slider.value) + 1);
+  let timer = null;
+  $("play").onclick = () => {
+    if (timer) { clearInterval(timer); timer = null; $("play").textContent = "Play"; return; }
+    if (Number(slider.value) >= steps.length - 1) go(0);
+    $("play").textContent = "Pause";
+    timer = setInterval(() => {
+      if (Number(slider.value) >= steps.length - 1) { $("play").onclick(); return; }
+      go(Number(slider.value) + 1);
+    }, 700);
+  };
+  for (const el of document.querySelectorAll(".step"))
+    el.onclick = () => go(steps.findIndex((s) => s.order === Number(el.dataset.order)));
+  document.querySelectorAll("#events tr[data-i]").forEach((tr) => (tr.onclick = () => go(Number(tr.dataset.i))));
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "ArrowLeft") go(Number(slider.value) - 1);
+    if (e.key === "ArrowRight") go(Number(slider.value) + 1);
+  });
+  go(steps.length - 1);
+}
+
+if (DATA) render(DATA);
+else document.body.innerHTML = "<p style='padding:2em'>No data. Generate this file with <code>why report</code>.</p>";
+</script>
+</body>
+</html>

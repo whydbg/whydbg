@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+build/
+dist/
+.venv/
+.pytest_cache/
+.code-review-graph/
+.DS_Store
+.whydbg-build/
+.idea/

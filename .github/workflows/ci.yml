@@ -1,0 +1,49 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  unit:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install pytest
+      - run: pytest -q
+
+  gdb-x86-64:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build dev image
+        run: docker build -t whydbg-dev docker
+      - name: Bug examples get the right verdict (x86-64, native ptrace)
+        run: scripts/check-examples.sh
+      - name: Crash triage groups by root cause
+        run: |
+          docker run --rm --cap-add=SYS_PTRACE --security-opt seccomp=unconfined \
+            -v "$PWD":/work -w /work whydbg-dev python3 scripts/check-triage.py
+      - name: MCP server end to end
+        run: |
+          docker run --rm --cap-add=SYS_PTRACE --security-opt seccomp=unconfined \
+            -v "$PWD":/work whydbg-dev bash -c \
+            'mkdir -p build && gcc -g -O0 -fno-omit-frame-pointer -o build/uaf examples/uaf.c &&
+             /opt/venv/bin/python tests/integration/mcp_smoke.py'
+      - name: Terminal view in a pseudo-terminal
+        run: |
+          docker run --rm --cap-add=SYS_PTRACE --security-opt seccomp=unconfined \
+            -v "$PWD":/work whydbg-dev /opt/venv/bin/python tests/integration/tui_smoke.py
+      - name: HTML report
+        run: |
+          docker run --rm --cap-add=SYS_PTRACE --security-opt seccomp=unconfined \
+            -v "$PWD":/work whydbg-dev bash -c \
+            'gdb -q -nx -batch -x src/whydbg/gdbinit.py -ex "why track on" -ex run \
+               -ex "why report build/uaf.html" build/uaf && grep -q use-after-free build/uaf.html'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: reports
+          path: build/*.html

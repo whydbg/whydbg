@@ -1,0 +1,89 @@
+#!/usr/bin/env bash
+# whydbg on macOS: GDB + whydbg in a Linux container, working on the current directory.
+#
+#   whydbg-docker ./prog [args...]     debug a Linux binary
+#   whydbg-docker prog.c [args...]     build it with gcc -g -O0 in the container, then debug
+#   whydbg-docker --x86 prog.c [...]   build it for x86-64 instead (runs under qemu-user)
+#   whydbg-docker triage prog[.c] crashes/ [-- args with @@]
+#                                      group fuzzer crashes by root cause, rate them
+#   whydbg-docker                      plain GDB with whydbg loaded
+#
+# The current directory is mounted at the same path, so file names match the Mac.
+# Heap tracking is on from the start: type `run`, then `why explain` or `why tui`.
+set -euo pipefail
+
+REPO="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
+IMAGE="${WHYDBG_IMAGE:-whydbg-dev}"
+
+if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
+  echo "whydbg: building the $IMAGE image (first run only)..." >&2
+  docker build -q -t "$IMAGE" "$REPO/docker" >/dev/null
+fi
+
+elf_machine() {  # prints x86-64 / aarch64 / other for an ELF file, nothing otherwise
+  local magic machine
+  magic="$(head -c 4 "$1" | od -An -tx1 | tr -d ' \n')"
+  [[ "$magic" == "7f454c46" ]] || return 0
+  machine="$(dd if="$1" bs=1 skip=18 count=2 2>/dev/null | od -An -tu2 | tr -d ' ')"
+  case "$machine" in 62) echo x86-64 ;; 183) echo aarch64 ;; *) echo other ;; esac
+}
+
+tty_flags=(-i); [[ -t 0 && -t 1 ]] && tty_flags=(-it)
+run_container() {
+  exec docker run "${tty_flags[@]}" --rm --cap-add=SYS_PTRACE --security-opt seccomp=unconfined \
+    -e TERM="${TERM:-xterm-256color}" -e GDB="${gdb:-gdb}" -e WHYDBG_AUTO="${auto:-}" \
+    -e PYTHONPATH=/opt/whydbg/src \
+    -v "$REPO/src":/opt/whydbg/src:ro -v "$PWD":"$PWD" -w "$PWD" \
+    "$IMAGE" bash -c "$1" whydbg "${@:2}"
+}
+
+build_cmd() {  # build_cmd src out cc: compile quietly, show the log only on failure
+  echo "mkdir -p .whydbg-build && { $3 -g -O0 -fno-omit-frame-pointer -o '$2' '$1' 2>.whydbg-build/cc.log || { cat .whydbg-build/cc.log; exit 1; }; }"
+}
+
+if [[ "${1:-}" == "triage" ]]; then
+  shift
+  [[ $# -ge 2 ]] || { echo "usage: whydbg triage prog[.c] crashes/... [-- args with @@]" >&2; exit 2; }
+  target="$1"; shift
+  pre="true"
+  case "$target" in
+    *.c|*.cc|*.cpp|*.cxx)
+      out=".whydbg-build/$(basename "${target%.*}")"
+      cc=gcc; [[ "$target" == *.c ]] || cc=g++
+      pre="$(build_cmd "$target" "$out" "$cc")"
+      target="$out" ;;
+  esac
+  run_container "$pre && exec python3 -m whydbg.triage \"\$@\"" "$target" "$@"
+fi
+
+gdb=gdb
+x86=0
+auto=
+if [[ "${1:-}" == "--x86" ]]; then x86=1; shift; fi
+script='exec $GDB -q -x /opt/whydbg/src/whydbg/gdbinit.py "$@"'
+args=()
+if [[ $# -gt 0 ]]; then
+  target="$1"; shift
+  [[ -e "$target" ]] || { echo "whydbg: $target: no such file" >&2; exit 1; }
+  case "$target" in
+    *.c|*.cc|*.cpp|*.cxx)
+      out=".whydbg-build/$(basename "${target%.*}")"
+      cc=gcc; [[ "$target" == *.c ]] || cc=g++
+      if [[ $x86 == 1 ]]; then cc="x86_64-linux-gnu-$cc"; out="$out-x86"; gdb=gdb-multiarch; fi
+      # compiler output only when the build fails
+      script="mkdir -p .whydbg-build && { $cc -g -O0 -fno-omit-frame-pointer -o '$out' '$target' 2>.whydbg-build/cc.log || { cat .whydbg-build/cc.log; exit 1; }; } && $script"
+      target="$out" ;;
+    *)
+      arch="$(elf_machine "$target")"
+      host="$(docker info --format '{{.Architecture}}' 2>/dev/null || true)"
+      if [[ "$arch" == "x86-64" && "$host" == "aarch64" ]]; then
+        # Emulated x86-64 containers cannot ptrace: whydbg runs it under qemu-user instead.
+        gdb=gdb-multiarch
+      fi ;;
+  esac
+  # Run it, explain the crash, then offer the TUI, a report or the GDB prompt.
+  args=(-ex "why auto $(printf '%q ' "$target" "$@")")
+  auto=1
+fi
+
+run_container "$script" "${args[@]}"
