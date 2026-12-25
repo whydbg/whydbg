@@ -49,10 +49,12 @@ def _elf_machine(path: str) -> Optional[int]:
     return int.from_bytes(head[18:20], "little")
 
 
-def _gdb_for(program: str) -> str:
+def _check_arch(program: str) -> None:
     host = {"x86_64": 62, "aarch64": 183}.get(os.uname().machine)
     machine = _elf_machine(program)
-    return "gdb-multiarch" if machine and host and machine != host else "gdb"
+    if machine and host and machine != host:
+        raise SystemExit(f"whydbg triage: {program} is not built for this machine "
+                         f"({os.uname().machine}); whydbg debugs native binaries only")
 
 
 def run_one(program: str, crash: str, args: List[str], stdin: bool, timeout: int) -> dict:
@@ -62,7 +64,7 @@ def run_one(program: str, crash: str, args: List[str], stdin: bool, timeout: int
     if stdin:
         line += f" < {shlex.quote(crash)}"
     t0 = time.time()
-    cmd = [_gdb_for(program), "-q", "-nx", "-batch",
+    cmd = [os.environ.get("WHYDBG_GDB", "gdb"), "-q", "-nx", "-batch",
            "-ex", "set debuginfod enabled off",
            "-ex", "set startup-with-shell on",
            "-x", GDBINIT,
@@ -374,14 +376,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("crashes", nargs="+", help="crash files or directories (AFL++ crashes/, ...)")
     ap.add_argument("--stdin", action="store_true", help="feed each input on stdin instead of @@")
     ap.add_argument("-j", "--jobs", type=int, default=0)
-    ap.add_argument("--timeout", type=int, default=0,
-                    help="seconds per input (default 120, 600 under qemu-user)")
+    ap.add_argument("--timeout", type=int, default=120, help="seconds per input")
     ap.add_argument("--json", action="store_true")
     a = ap.parse_args(argv)
     if a.stdin and target_args == ["@@"]:
         target_args = []
-    if not a.timeout:  # qemu single-steps watched runs: much slower
-        a.timeout = 600 if _gdb_for(a.program) == "gdb-multiarch" else 120
+    _check_arch(a.program)
     crashes = collect(a.crashes)
     if not crashes:
         print("whydbg triage: no input files found", file=sys.stderr)

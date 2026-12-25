@@ -150,7 +150,7 @@ def bad_values(sig: dict) -> List[Tuple[int, str]]:
 
 
 def guess_fault_addr(sig: dict) -> Optional[int]:
-    """When the target gives no si_addr (qemu-user), look for a null-ish base
+    """When the target gives no si_addr (some remote stubs), look for a null-ish base
     register in the faulting instruction."""
     if sig.get("fault_addr") is not None or sig.get("signo") not in (7, 11):
         return sig.get("fault_addr")
@@ -455,7 +455,99 @@ def indirect_call() -> Optional[dict]:
                 out["slot"] = slot
         except Exception:
             pass
+    if out["slot"] is None:  # register call (blr x1, call *%rax): where was it loaded from?
+        out["slot"] = _slot_from_load(site, asm)
+    if out["slot"] is None:  # last resort: the only place in .data/.bss holding the value
+        hits = find_in_data(pc)
+        if len(hits) == 1:
+            out["slot"] = hits[0]
     return out
+
+
+def _back_insns(addr: int, n: int) -> List[Tuple[int, str]]:
+    """Up to n instructions before addr, nearest first."""
+    out = []
+    for _ in range(n):
+        prev = _insn_before(addr)
+        if not prev:
+            break
+        out.append(prev)
+        addr = prev[0]
+    return out
+
+
+def _slot_from_load(call_site: int, call_asm: str) -> Optional[int]:
+    """Follow the called register back to the load that filled it.
+
+    AArch64: `adrp x0, P; add x0, x0, #A; ldr x1, [x0, #O]; blr x1`.
+    x86-64:  `mov 0x...(%rip),%rax  # 0xSLOT; call *%rax`."""
+    m = re.search(r"\b(?:blr|br)\s+(x\d+)", call_asm)
+    if m:
+        reg = m.group(1)
+        back = _back_insns(call_site, 12)
+        for k, (_, asm) in enumerate(back):
+            ld = re.match(rf"ldr\s+{reg},\s*\[(x\d+|sp)(?:,\s*#(-?\d+|-?0x[0-9a-f]+))?\]", asm.strip())
+            if not ld:
+                continue
+            base_reg, off = ld.group(1), int(ld.group(2) or "0", 0)
+            base = add = None
+            for _, a2 in back[k + 1:]:  # the most recent definitions of the base
+                a2 = a2.strip()
+                if add is None:
+                    m2 = re.match(rf"add\s+{base_reg},\s*{base_reg},\s*#(0x[0-9a-f]+|\d+)", a2)
+                    if m2:
+                        add = int(m2.group(1), 0)
+                        continue
+                m3 = re.match(rf"adrp\s+{base_reg},\s*(0x[0-9a-f]+)", a2)
+                if m3:
+                    base = int(m3.group(1), 16) + (add or 0)
+                    break
+                if re.match(rf"\w+\s+{base_reg}\b", a2):
+                    break  # defined some other way: give up
+            if base is not None:
+                return base + off
+            return None
+        return None
+    m = re.search(r"call\s+\*%(\w+)", call_asm)
+    if m:
+        for _, asm in _back_insns(call_site, 6):
+            if re.search(rf"mov\s+.*,%{m.group(1)}\b", asm):
+                c = re.search(r"#\s*(0x[0-9a-f]+)", asm)
+                return int(c.group(1), 16) if c else None
+    return None
+
+
+def _data_ranges() -> List[Tuple[int, int, str]]:
+    """(start, end, name) of the program's writable data sections."""
+    try:
+        text = gdb.execute("maint info sections", to_string=True)
+    except gdb.error:
+        return []
+    out = []
+    for m in re.finditer(r"0x([0-9a-f]+)->0x([0-9a-f]+) at 0x[0-9a-f]+: (\.data|\.bss)\b", text):
+        out.append((int(m.group(1), 16), int(m.group(2), 16), m.group(3)))
+    return out
+
+
+def find_in_data(value: int, limit: int = 4) -> List[int]:
+    """8-aligned addresses in .data/.bss holding value (where a register-called
+    function pointer was loaded from: `blr x1` says nothing about memory)."""
+    hits = []
+    for start, end, _ in _data_ranges():
+        if end - start > (64 << 20):
+            continue
+        try:
+            blob = gp._read(start, end - start)
+        except Exception:
+            continue
+        # AArch64 drops the top byte of a branch target (TBI): match the low 7 bytes
+        needle = struct.pack("<Q", value & MASK64)[:7]
+        at = blob.find(needle)
+        while at >= 0 and len(hits) < limit:
+            if (start + at) % 8 == 0:
+                hits.append(start + at)
+            at = blob.find(needle, at + 1)
+    return hits
 
 
 def section_of(addr: int) -> Optional[str]:
@@ -481,14 +573,6 @@ def _writer_insn(pc: int) -> Optional[Tuple[int, str]]:
 
 def _launch_to_entry() -> None:
     """Re-run the program and stop at its first instruction (output hidden)."""
-    if gp.LAUNCHER is not None:
-        gp.LAUNCHER.mute = True
-        try:
-            with gp.quiet():
-                gp.LAUNCHER.start()
-        finally:
-            gp.LAUNCHER.mute = False
-        return
     tty = gdb.parameter("inferior-tty") or ""
     gdb.execute("set inferior-tty /dev/null", to_string=True)
     try:
@@ -496,9 +580,6 @@ def _launch_to_entry() -> None:
             gdb.execute("starti", to_string=True)
     finally:
         gdb.execute(f"set inferior-tty {tty}" if tty else "set inferior-tty", to_string=True)
-
-
-SW_BUDGET = float(os.environ.get("WHYDBG_SW_BUDGET", "240"))  # seconds for a whole-run software watchpoint (qemu-user)
 
 
 def rerun_and_watch(addrs: List[int], start_seq: int, start_func: Optional[str] = None) -> dict:
@@ -509,8 +590,6 @@ def rerun_and_watch(addrs: List[int], start_seq: int, start_func: Optional[str] 
     if start_seq <= 0 and not start_func:
         start_func = "@entry"  # not heap memory: watch it from the first instruction
     addrs = list(dict.fromkeys(a & ~7 for a in addrs))[:MAX_WATCH]
-    if gp.LAUNCHER is not None and not start_func:  # qemu-user: no hardware watchpoints
-        return _rerun_stepped(addrs, start_seq)
     guards: List[int] = []
     if "aarch64" in gdb.selected_frame().architecture().name():
         # AArch64 Linux reports the start of a wide store (stp q, dc zva), which
@@ -526,7 +605,6 @@ def rerun_and_watch(addrs: List[int], start_seq: int, start_func: Optional[str] 
     gdb.execute("set confirm off")
     writes: List[dict] = []
     watches: List[_WriteWatch] = []
-    interrupted = False
     hw_param = gdb.parameter("can-use-hw-watchpoints")
     # A watched re-run can be much slower than real time: keep alarm()
     # timeouts (common in CTF binaries) from killing the program.
@@ -536,11 +614,6 @@ def rerun_and_watch(addrs: List[int], start_seq: int, start_func: Optional[str] 
         gp._reset_inflight()
         if start_func == "@entry":
             _launch_to_entry()
-            if gp.LAUNCHER is not None:
-                gdb.execute("set can-use-hw-watchpoints 0", to_string=True)
-                guards = []
-                gp.note("no hardware watchpoints under qemu: single-stepping the whole run "
-                        f"(up to {SW_BUDGET:.0f}s)")
         elif start_func:
             entry = gdb.Breakpoint(start_func, internal=True, temporary=True)
             entry.silent = True
@@ -548,9 +621,6 @@ def rerun_and_watch(addrs: List[int], start_seq: int, start_func: Optional[str] 
                 gp.launch()
             if entry.is_valid():
                 entry.delete()
-            if gp.LAUNCHER is not None:
-                gdb.execute("set can-use-hw-watchpoints 0", to_string=True)
-                guards = []
         else:
             gp.STOP_AT_SEQ = start_seq
             with gp.quiet():
@@ -562,11 +632,8 @@ def rerun_and_watch(addrs: List[int], start_seq: int, start_func: Optional[str] 
         watches = [_WriteWatch(a, writes) for a in addrs] + \
                   [_WriteWatch(g, writes, record=False) for g in guards]
         try:
-            sw = gp.LAUNCHER is not None and start_func is not None
-            stalled = _continue_with_budget(SW_BUDGET if sw else (HW_BUDGET if guards else None))
-            if stalled and sw:
-                interrupted = True
-            elif stalled:
+            stalled = _continue_with_budget(HW_BUDGET if guards else None)
+            if stalled:
                 # A wide store GDB cannot match to the watchpoint makes it
                 # re-execute the store forever: use the exact, slower way.
                 for w in watches:
@@ -595,10 +662,7 @@ def rerun_and_watch(addrs: List[int], start_seq: int, start_func: Optional[str] 
         gdb.execute(f"set can-use-hw-watchpoints {hw_param}", to_string=True)
         gdb.execute("handle SIGALRM nostop noprint pass", to_string=True)
         _select_level(level)
-    out = {"ok": True, "watched": addrs, "writes": writes, "stopped": signal_info()}
-    if interrupted:
-        out["note"] = f"stopped watching after {SW_BUDGET:.0f}s; writes up to then"
-    return out
+    return {"ok": True, "watched": addrs, "writes": writes, "stopped": signal_info()}
 
 
 HW_BUDGET = 8.0  # seconds a hardware-watchpoint re-run may take before whydbg gives up on it
@@ -608,9 +672,7 @@ def _continue_with_budget(budget: Optional[float]) -> bool:
     """`continue`; after budget seconds interrupt the program. True when interrupted."""
     import signal as _signal
     import threading
-    # Native: SIGINT the program. qemu-user dies on SIGINT, so interrupt GDB
-    # itself instead: it sends the remote stub a break, like Ctrl-C.
-    pid = os.getpid() if gp.LAUNCHER is not None else gdb.selected_inferior().pid
+    pid = gdb.selected_inferior().pid
     fired = [False]
 
     def interrupt() -> None:
@@ -647,7 +709,7 @@ def _restart_to(seq: Optional[int]) -> bool:
 
 
 def _rerun_stepped(addrs: List[int], start_seq: int, reason: str = "") -> dict:
-    """Watchpoints without debug registers, in two passes.
+    """Exact watchpoints when hardware ones fail (a stalled wide store), in two passes.
 
     1. Re-run once, reading the watched words at every heap event, to find
        the event intervals in which they changed.
@@ -655,23 +717,14 @@ def _rerun_stepped(addrs: List[int], start_seq: int, reason: str = "") -> dict:
        single-steps), which keeps single-stepping short."""
     level = _selected_level()
     gp.note("re-running to find when " + ", ".join(f"0x{a:x}" for a in addrs)
-            + f" changed ({reason or 'no hardware watchpoints on this target'})")
+            + f" changed ({reason or 'no hardware watchpoints'})")
     writes: List[dict] = []
     hw = gdb.parameter("can-use-hw-watchpoints")
     at_end = False
-    threads = [0]
-
-    def on_thread(_event) -> None:
-        threads[0] += 1
-
     try:
         gp.PROBES[:] = addrs
         gp.PROBE_LOG.clear()
-        gdb.events.new_thread.connect(on_thread)
-        try:
-            _restart_to(None)
-        finally:
-            gdb.events.new_thread.disconnect(on_thread)
+        _restart_to(None)
         final = {}
         for a in addrs:
             try:
@@ -681,13 +734,6 @@ def _rerun_stepped(addrs: List[int], start_seq: int, reason: str = "") -> dict:
         gp.PROBES[:] = []
         points = [(seq, v) for seq, v in gp.PROBE_LOG if seq >= start_seq] + [(None, final)]
         intervals = [(s0, s1) for (s0, v0), (s1, v1) in zip(points, points[1:]) if v0 != v1]
-        if threads[0] > 1:
-            # Single-stepping a multi-threaded program through qemu's gdbstub
-            # can stall; report the intervals without exact instructions.
-            gp.note(f"{len(intervals)} interval(s) changed them; the program is "
-                  "multi-threaded, so not stepping through them under qemu")
-            return {"ok": True, "watched": addrs, "writes": [], "stopped": signal_info(),
-                    "mode": "probed", "intervals": [[a, b] for a, b in intervals]}
         gp.note(f"{len(intervals)} interval(s) changed them; stepping through each")
         gdb.execute("set can-use-hw-watchpoints 0", to_string=True)
         for s0, s1 in intervals[:6]:
@@ -1097,7 +1143,7 @@ def _verdict(r: dict, h: Optional[heapmod.Heap] = None) -> Tuple[dict, List[dict
                      if len(mine) > 1 else f"; it was written at {at(last)}")
             if len(culprits) == 1 and len(mine) > 2:
                 text += " (every overwrite comes from that one instruction)"
-            if last["new"] != pc:
+            if (last["new"] or 0) & MASK56 != pc & MASK56:  # AArch64 TBI drops the top byte
                 text += (f". The values differ between runs (the program uses random data"
                          f" or the input changed), the writer does not")
             for w in (mine[:1] + mine[-1:]) if len(mine) > 1 else mine:

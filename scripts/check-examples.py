@@ -17,20 +17,20 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BUILD = os.path.join(ROOT, "build")
 
 
-X86 = os.environ.get("WHYDBG_X86") == "1"  # cross-build for x86-64, run under qemu-user
-
 
 def run(src: str) -> dict:
-    exe = os.path.join(BUILD, os.path.splitext(os.path.basename(src))[0] + ("-x86" if X86 else ""))
+    exe = os.path.join(BUILD, os.path.splitext(os.path.basename(src))[0])
     cc = "gcc" if src.endswith(".c") else "g++"
-    if X86:
-        cc = "x86_64-linux-gnu-" + cc
+    with open(src) as fh:
+        head = fh.read(400)
+    m = re.search(r"//\s*cflags:\s*(.*)", head)
+    extra = m.group(1).split() if m else []
     subprocess.run([cc, "-g", "-O0", "-fno-omit-frame-pointer", "-w", "-o", exe, src,
-                    "-lpthread"], check=True)
+                    "-lpthread", *extra], check=True)
     t0 = time.time()
     try:
         out = subprocess.run(
-            ["gdb-multiarch" if X86 else "gdb", "-q", "-nx", "-batch",
+            ["gdb", "-q", "-nx", "-batch",
              "-ex", "set debuginfod enabled off",
              "-x", os.path.join(ROOT, "src/whydbg/gdbinit.py"),
              "-ex", "why run", "-ex", "why explain --json", exe],
@@ -69,7 +69,7 @@ def main() -> int:
         passed += ok
         print(f"{'PASS' if ok else 'FAIL'}  {os.path.basename(src):<20} want={want:<16} got={got:<16} {r['seconds']:.1f}s")
         print(f"      {(r.get('verdict') or {}).get('text') or r.get('error')}")
-    print(f"\n{passed}/{total} verdicts correct" + (" (x86-64 under qemu-user)" if X86 else ""))
+    print(f"\n{passed}/{total} verdicts correct")
     return 1 if failed else 0
 
 

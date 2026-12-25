@@ -7,8 +7,19 @@ chain (allocate, free, overwrite, crash) back to the line that broke the memory.
 fuzzer's crash directory, it groups the crashes by root cause and tells you which ones
 an attacker can control.
 
-**Status: initial model.** Linux, glibc, x86-64 and aarch64, C/C++. Works on macOS
-through Docker.
+**Status: initial model.** Linux, glibc, x86-64 and aarch64, C/C++.
+
+## Install
+
+```sh
+sudo apt install gdb libc6-dbg        # Fedora: dnf install gdb glibc-debuginfo
+pipx install git+https://github.com/whydbg/whydbg
+whydbg prog.c                         # or: whydbg ./prog args... < input
+```
+
+whydbg runs your system GDB natively (ptrace and hardware watchpoints), which is what
+keeps a full re-run under a second. It does not run under emulation: on a Mac, use a
+Linux machine or VM of the binary's architecture.
 
 ## Triage a fuzzer's crashes
 
@@ -50,7 +61,8 @@ $ whydbg triage ./recparse crashes/
 
 Inputs are passed as a file (`@@`, the default) or on stdin (`--stdin`):
 `whydbg triage ./target crashes/ -- -o /dev/null @@`. `--json` prints machine-readable
-groups. Each input is run under GDB with heap tracking and watchpoints, in parallel.
+groups. Each input is run under GDB with heap tracking and watchpoints; `-j N` runs N at
+a time (default: one per CPU).
 
 ## Explain one crash
 
@@ -94,21 +106,22 @@ your own GDB, `run` then `why explain` does the same.
    them (or the function that owns a stack buffer). Every write is recorded with its
    source line and the pointers the writing function held.
 4. **Verdict.** use-after-free, heap-overflow, double-free, invalid-free,
-   stack-buffer-overflow, null-deref, or unknown, with the cause chain in time order.
+   stack-buffer-overflow, function pointer overwritten (control-flow hijack, also in
+   stripped binaries), null-deref, or unknown, with the cause chain in time order.
 
 No preparation is needed: `run` as usual. When the program crashes, whydbg prints a
 one-line verdict; `why explain` re-runs it with heap tracking if it was off.
 
 ### Accuracy
 
-`examples/` holds 23 buggy programs (C and C++, threads, a small key-value store where
-the bad write happens hundreds of heap events before the crash). Each declares the
-expected verdict; `scripts/check-examples.sh` checks them.
+`examples/` holds 24 buggy programs (C and C++, threads, a stripped binary, a small
+key-value store where the bad write happens hundreds of heap events before the crash).
+Each declares the expected verdict; `scripts/check-examples.py` checks them, and CI runs
+them on x86-64 and aarch64 Linux.
 
 | Target | Correct verdicts |
 |---|---|
-| aarch64 Linux (native GDB) | 23/23 |
-| x86-64 Linux under qemu-user (on Apple Silicon) | 23/23 |
+| aarch64 Linux (native GDB) | 24/24 |
 
 These are programs written for the test, not a sample of real-world bugs.
 
@@ -130,7 +143,6 @@ or the bad value inside the object a pointer refers to).
 | `why heap [--json]` | Every chunk of the main heap, with free-bin labels and corruption checks. |
 | `why summary [--json]` | Heap totals, free bins, biggest live allocation sites. |
 | `why events [N]` | The last N heap events and allocator misuse. |
-| `why run [args]` | Same as `run`; for x86-64 binaries in an arm64 container it runs them under qemu-user. |
 | `why tui [--no-rerun]` | Full-screen terminal view: cause chain, heap map over time, events. |
 | `why hints [on\|off]` | One-line verdict printed when the program crashes (on by default). |
 | `why report [path]` | Same view as a self-contained HTML file (or `.json` for `python -m whydbg.tui`). |
@@ -148,46 +160,10 @@ pip install "whydbg[mcp]"
 claude mcp add whydbg -- whydbg-mcp
 ```
 
-On macOS, run it in the Linux dev container:
-
-```sh
-docker build -t whydbg-dev docker
-claude mcp add whydbg -- docker run -i --rm --cap-add=SYS_PTRACE \
-  --security-opt seccomp=unconfined -v "$PWD":/work whydbg-dev /opt/venv/bin/python -m whydbg.mcp_server
-```
-
-## Try it
-
-```sh
-scripts/demo-uaf.sh          # builds examples/uaf.c, runs it under GDB in Docker
-scripts/check-examples.sh    # every example in examples/ must get its expected verdict
-```
-
-## On macOS
-
-whydbg needs Linux and glibc. On a Mac, `scripts/whydbg-docker` runs GDB + whydbg
-in a Linux container on the current directory (same paths as on the Mac):
-
-```sh
-ln -s "$PWD/scripts/whydbg-docker" ~/.local/bin/whydbg
-whydbg prog.c          # builds with gcc -g -O0 in the container, then opens GDB
-whydbg ./prog args...  # or a Linux binary
-(gdb) run
-(gdb) why tui
-```
-
-x86-64 binaries work too, on Apple Silicon: emulated x86-64 containers cannot ptrace,
-so whydbg runs them under qemu-user inside the arm64 container and attaches to qemu's
-gdbstub. Start them with `why run` instead of `run`. `whydbg --x86 prog.c` builds for x86-64.
-qemu's gdbstub has no write watchpoints, so whydbg first finds between which heap events a
-location changed, then single-steps only those stretches. Multi-threaded programs skip
-the single-stepping and report the intervals.
-
 ## Use it in your own GDB
 
 ```sh
-pip install whydbg   # or clone this repository
-gdb -x "$(python3 -c 'import whydbg, os; print(os.path.dirname(whydbg.__file__))')/gdbinit.py" ./your-program
+whydbg gdbinit >> ~/.gdbinit   # then: gdb ./prog, run, why explain
 ```
 
 Install your distribution's libc debug symbols (`libc6-dbg` on Debian/Ubuntu)
@@ -197,24 +173,22 @@ so whydbg can read `main_arena`. Without them only tcache bins are labelled.
 
 - rr backend for the "why" engine (reverse-continue instead of re-execution).
 - Benchmark: 20-30 bug programs, plain GDB MCP vs whydbg MCP (success rate, tool calls, tokens).
-- More verdicts: stack buffer overflow, uninitialized reads, out-of-bounds reads.
+- More verdicts: uninitialized reads, out-of-bounds reads.
+- ASan builds and optimized (-O2) code.
 
 ## Development
 
-`scripts/check-triage.py` (in the dev container) builds `recparse.c`, generates its crash
-corpus and checks that every input lands in the group of its real bug.
-
-
 ```sh
-uv run --no-project --with pytest python -m pytest -q   # parser unit tests, no GDB needed
-scripts/check-examples.sh                                 # verdicts for examples/*.c, in Docker
+pytest -q                          # parser and triage unit tests, no GDB needed
+python3 scripts/check-examples.py  # verdicts for examples/*.c
+python3 scripts/check-triage.py    # recparse.c crash corpus lands in the right groups
 ```
 
-Each file in `examples/` starts with `// expect: <verdict>`. Adding a bug example is
-adding a test.
+Each file in `examples/` starts with `// expect: <verdict>` (and optionally
+`// cflags: ...`). Adding a bug example is adding a test.
 
-On Apple Silicon, `PLATFORM=linux/amd64` does not work: the emulated container
-cannot ptrace. CI runs the x86-64 GDB test on a real x86-64 runner.
+Working from macOS: `scripts/check-examples.sh` and `scripts/whydbg-docker` run the same
+things in an arm64 Linux container (`docker/Dockerfile`).
 
 ## License
 

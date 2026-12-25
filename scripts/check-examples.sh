@@ -4,4 +4,4 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 docker build -q -t whydbg-dev docker >/dev/null
 docker run --rm --cap-add=SYS_PTRACE --security-opt seccomp=unconfined \
-  -e WHYDBG_X86="${WHYDBG_X86:-}" -v "$PWD":/work whydbg-dev python3 scripts/check-examples.py "$@"
+  -v "$PWD":/work whydbg-dev python3 scripts/check-examples.py "$@"

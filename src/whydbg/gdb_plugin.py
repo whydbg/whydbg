@@ -31,16 +31,13 @@ TRACKER = Tracker()
 LAST_SIGNAL: Optional[str] = None
 CRASH_SIGNALS = {"SIGSEGV": 11, "SIGBUS": 7, "SIGABRT": 6, "SIGILL": 4, "SIGFPE": 8}
 HINTS = True
-# Callable that starts the program from the beginning and runs it; None means
-# the native `run` command. The qemu backend replaces it.
-LAUNCHER = None
 _QUIET = 0
 # When set, the return breakpoint of this allocation seq stops the program
 # (used by the re-execution engine to stop right after an allocation).
 STOP_AT_SEQ: Optional[int] = None
 # Addresses whose 8-byte values are recorded at every heap event (PROBE_LOG:
 # [(seq, {addr: value})]). Used to find which event interval changed them
-# when hardware watchpoints are not available (qemu-user).
+# when hardware watchpoints fail.
 PROBES: List[int] = []
 PROBE_LOG: List[tuple] = []
 
@@ -280,8 +277,7 @@ def _mute(on: bool) -> Optional[dict]:
 
     The stop message bypasses `to_string` and logging redirects, but silent
     `catch signal` catchpoints replace it with nothing. One catchpoint per
-    signal, so the hit count tells which one stopped the program (qemu's
-    stub gives no $_siginfo)."""
+    signal, so the hit count tells which one stopped the program."""
     if not on:
         return None
     names = list(CRASH_SIGNALS)
@@ -327,19 +323,12 @@ def _set_param(name: str, value) -> None:
 
 
 def can_restart() -> bool:
-    return LAUNCHER is not None or connection_type() in ("native", "")
+    return connection_type() in ("native", "")
 
 
 def launch() -> None:
     """Re-run the program from the beginning until it stops; its output is
     hidden (the user saw it on the first run)."""
-    if LAUNCHER is not None:
-        LAUNCHER.mute = True
-        try:
-            LAUNCHER()
-        finally:
-            LAUNCHER.mute = False
-        return
     tty = gdb.parameter("inferior-tty") or ""
     gdb.execute("set inferior-tty /dev/null", to_string=True)
     try:
@@ -395,7 +384,7 @@ def _heap_range() -> Optional[tuple]:
                         return int(lo, 16), int(hi, 16)
         except OSError:
             pass
-    # Core dumps and remote targets (qemu): ask glibc where the heap is.
+    # Core dumps and remote targets: ask glibc where the heap is.
     try:
         base = int(gdb.parse_and_eval("mp_.sbrk_base"))
         top = int(gdb.parse_and_eval("main_arena.top"))
@@ -435,6 +424,8 @@ def current_heap() -> heapmod.Heap:
 
 RED, GREEN, YELLOW, DIM, RESET = "\033[31m", "\033[32m", "\033[33m", "\033[2m", "\033[0m"
 BOLD, CYAN, MAGENTA = "\033[1m", "\033[36m", "\033[35m"
+if os.environ.get("NO_COLOR") or not os.isatty(1):  # https://no-color.org, pipes, CI logs
+    RED = GREEN = YELLOW = DIM = RESET = BOLD = CYAN = MAGENTA = ""
 
 
 def note(text: str) -> None:
@@ -725,18 +716,6 @@ class WhyTui(gdb.Command):
         tui.show(data)
 
 
-def _stdin_file(argstr: str) -> Optional[str]:
-    """The file of a `< file` redirection in a `run`-style string, if any."""
-    import shlex
-    toks = shlex.split(argstr or "")
-    for k, tok in enumerate(toks):
-        if tok == "<" and k + 1 < len(toks):
-            return toks[k + 1]
-        if tok.startswith("<") and len(tok) > 1:
-            return tok[1:]
-    return None
-
-
 def _plain_args(argstr: str) -> List[str]:
     """Program arguments from a `run`-style string, without shell redirections."""
     import shlex
@@ -755,31 +734,12 @@ def _plain_args(argstr: str) -> List[str]:
 
 
 def start_program(arg: str = "", from_tty: bool = False, capture: bool = False) -> None:
-    """First run: natively, or under qemu-user for another architecture."""
-    global LAUNCHER
-    from whydbg import qemu
-    program = gdb.current_progspace().filename
-    if LAUNCHER is None and program and qemu.needs_qemu(program):
-        argstr = arg if arg.strip() else (gdb.parameter("args") or "")
-        qemu.setup(program, _plain_args(argstr), _stdin_file(argstr))
-        if not capture:
-            print(f"whydbg: {qemu.elf_machine(program)} binary: running it under qemu-user")
-    if LAUNCHER is None:
-        gdb.execute(f"run {arg}" if arg.strip() else "run", from_tty, to_string=capture)
-        return
-    if arg.strip():
-        LAUNCHER.args = _plain_args(arg)
-    with quiet():
-        LAUNCHER.start()
-    gdb.execute("continue", from_tty, to_string=capture)
+    """First run of the program (output to the terminal)."""
+    gdb.execute(f"run {arg}" if arg.strip() else "run", from_tty, to_string=capture)
 
 
 class WhyRun(gdb.Command):
-    """why run [args]: start the program, natively or under qemu-user.
-
-    Same as `run` for programs of the host architecture. For other
-    architectures (x86-64 binaries in an arm64 container) it runs the program
-    under qemu-user and attaches to its gdbstub, so the re-run engine works."""
+    """why run [args]: same as `run` (kept for scripts that used it)."""
 
     def __init__(self):
         super().__init__("why run", gdb.COMMAND_RUNNING, gdb.COMPLETE_FILENAME)
@@ -809,15 +769,20 @@ class WhyAuto(gdb.Command):
         argv = shlex.split(arg) if arg.strip() else json.loads(os.environ.get("WHYDBG_ARGV", "[]"))
         if argv:
             gdb.execute(f"file {shlex.quote(argv[0])}", to_string=True)
-            gdb.execute("set args " + " ".join(shlex.quote(a) for a in argv[1:]), to_string=True)
+            redir = ("<", ">", ">>", "2>", "2>&1")
+            gdb.execute("set args " + " ".join(a if a in redir else shlex.quote(a) for a in argv[1:]),
+                        to_string=True)
         program = gdb.current_progspace().filename
         if not program:
             raise gdb.GdbError("usage: why auto <program> [args]")
         gdb.prompt_hook = _prompt
         name = os.path.basename(program)
+        shown = [a for k, a in enumerate(argv[1:]) if a not in ("<",) and (k == 0 or argv[k] != "<")]
         print(f"\n {BOLD}{CYAN}whydbg{RESET} {DIM}{__version__}{RESET}  {BOLD}{name}{RESET}"
-              f" {DIM}{' '.join(argv[1:])}{RESET}")
+              f" {DIM}{' '.join(shown)}{RESET}")
         print(f" {DIM}{'─' * 3} program output {'─' * 40}{RESET}")
+        import sys as _sys
+        _sys.stdout.flush()  # before the program writes to the same terminal
         cps = _mute(True)
         global _QUIET
         _QUIET += 1  # no crash hint: the full explanation follows
