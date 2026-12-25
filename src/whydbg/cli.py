@@ -71,7 +71,8 @@ def run(target: str, args: List[str]) -> int:
         with os.fdopen(fd, "wb") as fh:
             shutil.copyfileobj(sys.stdin.buffer, fh)
         argline += f" < {shlex.quote(stdin_file)}"
-    cmd = [_gdb(), "-q", "-nx", "-ex", "set debuginfod enabled off", "-x", GDBINIT,
+    cmd = [_gdb(), "-q", "-nx", "-ex", "set debuginfod enabled off", "-ex", "set pagination off",
+           "-x", GDBINIT,
            "-ex", f"why auto {argline}"]
     env = dict(os.environ, WHYDBG_AUTO="1")
     try:
@@ -87,7 +88,8 @@ def run(target: str, args: List[str]) -> int:
 
 
 def core(program: str, corefile: str) -> int:
-    return subprocess.call([_gdb(), "-q", "-nx", "-x", GDBINIT, "-ex", "why explain",
+    return subprocess.call([_gdb(), "-q", "-nx", "-ex", "set pagination off", "-x", GDBINIT,
+                            "-ex", "why explain",
                             program, corefile], env=dict(os.environ, WHYDBG_AUTO="1"))
 
 

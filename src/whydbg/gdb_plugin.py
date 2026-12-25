@@ -818,16 +818,41 @@ def _exit_code() -> Optional[int]:
         return None
 
 
+def _read_key(prompt: str) -> str:
+    """One keypress (no Enter needed) on a terminal; a line otherwise."""
+    import sys
+    import termios
+    import tty
+    sys.stdout.write(prompt)
+    sys.stdout.flush()
+    try:
+        fd = sys.stdin.fileno()
+        old = termios.tcgetattr(fd)
+    except (termios.error, ValueError, OSError):
+        try:
+            return input().strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            return "q"
+    try:
+        tty.setcbreak(fd)
+        ch = os.read(fd, 1).decode("utf-8", "replace")
+    except KeyboardInterrupt:
+        ch = "q"
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old)
+    if ch in ("\x03", "\x04", ""):  # Ctrl-C, Ctrl-D, EOF
+        ch = "q"
+    print(ch if ch.isprintable() else "")
+    return ch.strip().lower()
+
+
 def _menu(crashed: bool) -> None:
     keys = ([("t", "browse it (TUI)"), ("r", "save HTML report")] if crashed else []) + \
            [("g", "GDB prompt"), ("q", "quit")]
     line = "   ".join(f"{BOLD}{CYAN}{k}{RESET} {v}" for k, v in keys)
     while True:
         print(f"\n   {line}")
-        try:
-            choice = input("\001\033[1;36m\002   ❯ \001\033[0m\002").strip().lower()
-        except (EOFError, KeyboardInterrupt):
-            choice = "q"
+        choice = _read_key(f"{BOLD}{CYAN}   ❯ {RESET}")
         if choice in ("q", "quit", "exit"):
             gdb.execute("set confirm off", to_string=True)
             if analysis_live():

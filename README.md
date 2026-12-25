@@ -2,6 +2,8 @@
 
 > Ask your debugger why.
 
+![whydbg explains a use-after-free, then browses the cause chain in the terminal view](docs/demo.gif)
+
 whydbg explains **why** a C/C++ program crashed, not only where: it follows the cause
 chain (allocate, free, overwrite, crash) back to the line that broke the memory. For a
 fuzzer's crash directory, it groups the crashes by root cause and tells you which ones
