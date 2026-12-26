@@ -110,8 +110,9 @@ your own GDB, `run` then `why explain` does the same.
 4. **Verdict.** use-after-free, heap-overflow, double-free, invalid-free,
    stack-buffer-overflow, out-of-bounds (with the index that sent the pointer there),
    function pointer overwritten (control-flow hijack, also in stripped binaries),
-   stack exhaustion (with the recursion cycle), null-deref, or unknown, with the cause
-   chain in time order.
+   stack exhaustion (with the recursion cycle), type confusion (a function's address
+   read as data), null-deref (naming the NULL expression, e.g. `a->db->conn`), or
+   unknown, with the cause chain in time order.
 
 No preparation is needed: `run` as usual. When the program crashes, whydbg prints a
 one-line verdict; `why explain` re-runs it with heap tracking if it was off.
@@ -128,10 +129,12 @@ info, runs the public proofs of concept and checks what whydbg says:
 | Lua 5.3.2 #1, metatable reads its own freed field | use after free: block from `setnodevector`, freed by `luaH_resize` |
 | Lua 5.4.4 #9, deep nesting of coroutine.close | stack exhaustion: recursion through `luaB_close` … `callclosemethod`, 31,912 frames |
 | Lua 5.2.2 #1 and 5.4.4 #4, Lua stack overflows | heap overflow past the block from `luaD_reallocstack` |
+| Lua 5.2.3 #3, chunk with too many lines | out of bounds: `luai_ctype_` indexed with `token` = -1431367008, the low half of an address: an uninitialized integer |
+| Lua 5.4.3 #9, stack still active when closing a state | type confusion: `ci->func` refers to the C function `luaB_error`, read as a Lua closure |
 
 Of the 16 Lua bugs on [lua.org/bugs](https://www.lua.org/bugs.html) whose example
-crashes a 64-bit build, whydbg names the right kind of bug for 11, reports only the
-null dereference a bug ends in for 3, and has no verdict for 2. Every case, including
+crashes a 64-bit build, whydbg names the right kind of bug for 13 and reports only the
+null dereference a bug ends in for 3 (naming the NULL pointer). Every case, including
 the misses, is in the script. The results are the same with the programs built at `-O2`.
 
 ```
@@ -159,7 +162,7 @@ them on x86-64 and aarch64 Linux.
 
 | Target | Correct verdicts |
 |---|---|
-| aarch64 Linux (native GDB) | 25/25 |
+| aarch64 Linux (native GDB) | 27/27 |
 
 These are programs written for the test; the real bugs above are the check that matters.
 
@@ -211,7 +214,7 @@ so whydbg can read `main_arena`. Without them only tcache bins are labelled.
 
 - rr backend for the "why" engine (reverse-continue instead of re-execution).
 - Benchmark: 20-30 bug programs, plain GDB MCP vs whydbg MCP (success rate, tool calls, tokens).
-- More verdicts: uninitialized reads, out-of-bounds reads.
+- More verdicts: uninitialized reads.
 - ASan builds and optimized (-O2) code.
 
 ## Development

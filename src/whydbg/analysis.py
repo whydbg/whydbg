@@ -322,7 +322,57 @@ def _out_of_bounds(r: dict) -> Optional[Tuple[str, List[dict]]]:
         site = _site(a.alloc.frames[0].to_dict()) if a.alloc.frames else "an unknown site"
         text = f"`{p['name']}` = {ptr:#x} is {where} the {a.size}-byte block allocated at {site}{cause}"
         return text, _alloc_steps([a])
+    # 3. a global or static array indexed with a bad integer: fault - value*k
+    #    lands inside a data object (`table[token]` with a garbage token)
+    if fa is None:
+        return None
+    for iv in r.get("int_values") or []:
+        v = iv["value"]
+        if abs(v) < 0x1000:  # a small index past the end is an overflow, not this
+            continue
+        for k in (1, 2, 4, 8, 16):
+            g = _data_object(fa - v * k)
+            if g is None:
+                continue
+            name, start, size = g
+            d = start - fa if fa < start else fa - (start + size) + 1
+            where = f"{d:#x} bytes {'before' if fa < start else 'past the end of'}"
+            text = (f"the access at {fa:#x} is {where} `{name}` (a {size}-byte global), "
+                    f"indexed with `{iv['name']}` = {v}" + (f" times {k} bytes" if k > 1 else "")
+                    + f" ({_site(iv['site'])})")
+            if 0x10000 <= v & 0xFFFFFFFF and _looks_like_pointer_half(v):
+                text += "; that value is the low half of an address: an uninitialized or stale integer"
+            return text, []
     return None
+
+
+def _data_object(addr: int) -> Optional[Tuple[str, int, int]]:
+    """(name, start, size) of the global or static data object covering addr."""
+    try:
+        out = gdb.execute(f"info symbol {addr:#x}", to_string=True)
+    except gdb.error:
+        return None
+    m = re.match(r"(\S+)(?: \+ (\d+))? in section (\.\w+)", out)
+    if not m or m.group(3) not in (".data", ".rodata", ".bss", ".data.rel.ro"):
+        return None
+    name, off = m.group(1), int(m.group(2) or 0)
+    sym = gdb.lookup_static_symbol(name) or gdb.lookup_global_symbol(name)
+    if sym is None:
+        return None
+    size = sym.type.sizeof
+    return (name, addr - off, size) if off < size else None
+
+
+def _looks_like_pointer_half(v: int) -> bool:
+    """Is v's low 32 bits the low half of a mapped address (heap, stack, code)?"""
+    lo = v & 0xFFFFFFFF
+    sp = int(gdb.parse_and_eval("$sp")) & MASK64
+    pc = int(gdb.parse_and_eval("$pc")) & MASK64
+    for base in (sp, pc):
+        cand = (base & ~0xFFFFFFFF) | lo
+        if readable(cand):
+            return True
+    return False
 
 
 def _pointer_values(f: "gdb.Frame", depth: int = 1,
@@ -709,6 +759,154 @@ def find_in_data(value: int, limit: int = 4) -> List[int]:
                 hits.append(start + at)
             at = blob.find(needle, at + 1)
     return hits
+
+
+_EXPR = re.compile(r"[A-Za-z_]\w*(?:\s*(?:->|\.)\s*[A-Za-z_]\w*|\[[^\[\]]*\])*")
+
+
+def null_operand(f: "gdb.Frame", fa: Optional[int]) -> Optional[dict]:
+    """The pointer on the crash line that the faulting access went through:
+    `p->upvalues` in `p->upvalues[uv].name` when p->upvalues is NULL. Tries
+    every prefix of every member/index chain that is dereferenced next."""
+    if fa is None or fa >= 0x10000:
+        return None
+    line = source_line(f)
+    if not line:
+        return None
+    try:
+        old = gdb.selected_frame()
+    except gdb.error:
+        old = None
+    found = None
+    try:
+        f.select()
+        for m in _EXPR.finditer(line.split("//")[0]):
+            expr = m.group(0)
+            for d in re.finditer(r"->|\[", expr):
+                base = expr[: d.start()].strip()
+                try:
+                    v = gdb.parse_and_eval(base)
+                    t = v.type.strip_typedefs()
+                    if t.code != gdb.TYPE_CODE_PTR:
+                        continue
+                    val = int(v) & MASK64
+                except (gdb.error, RuntimeError):
+                    continue
+                if val <= fa < val + 0x1000:
+                    index = None
+                    if d.group(0) == "[":
+                        inner = re.match(r"\[([^\[\]]*)\]", expr[d.start():])
+                        if inner and re.fullmatch(r"\s*[A-Za-z_][\w.>-]*\s*", inner.group(1)):
+                            try:
+                                index = (inner.group(1).strip(),
+                                         int(gdb.parse_and_eval(inner.group(1))))
+                            except (gdb.error, RuntimeError):
+                                pass
+                    cand = {"expr": base, "value": val, "index": index}
+                    if found is None or (val == 0 and found["value"] != 0):
+                        found = cand
+            if found and found["value"] == 0:
+                break
+    finally:
+        if old is not None:
+            try:
+                old.select()
+            except gdb.error:
+                pass
+    return found
+
+
+def _text_ranges() -> List[Tuple[int, int]]:
+    try:
+        text = gdb.execute("maint info sections", to_string=True)
+    except gdb.error:
+        return []
+    return [(int(m.group(1), 16), int(m.group(2), 16)) for m in
+            re.finditer(r"0x([0-9a-f]+)->0x([0-9a-f]+) at 0x[0-9a-f]+: \.text\b", text)]
+
+
+def _code_holder(user: "gdb.Frame", fstart: int, frames: int = 4) -> Optional[dict]:
+    """The local (or a field one pointer away from it) that holds or points to
+    the address of a function: `fp`, `obj->fn`, or `ci->func` pointing at a slot
+    whose first word is that address."""
+    f = user
+    for _ in range(frames):
+        if f is None or not is_user(f):
+            break
+        for name, typ, p in _pointer_values(f, globals_too=False):
+            if p == fstart:
+                return {"name": name, "frame": frame_of(f).to_dict()}
+            if p < 0x10000:
+                continue
+            try:
+                if struct.unpack("<Q", gp._read(p, 8))[0] == fstart:
+                    return {"name": f"*{name}", "frame": frame_of(f).to_dict()}
+                v = gdb.parse_and_eval(f"*({typ}){p:#x}")
+                t = v.type.strip_typedefs()
+            except Exception:
+                continue
+            if t.code not in (gdb.TYPE_CODE_STRUCT, gdb.TYPE_CODE_UNION):
+                continue
+            for field in t.fields():
+                if not field.name or field.type.strip_typedefs().code != gdb.TYPE_CODE_PTR:
+                    continue
+                try:
+                    q = int(v[field.name]) & MASK64
+                    if q == fstart or (q >= 0x10000 and
+                                       struct.unpack("<Q", gp._read(q, 8))[0] == fstart):
+                        return {"name": f"{name}->{field.name}", "frame": frame_of(f).to_dict()}
+                except Exception:
+                    continue
+        try:
+            f = f.older()
+        except gdb.error:
+            break
+    return None
+
+
+def code_as_data(sig: dict, values: List[Tuple[int, str]], user) -> Optional[dict]:
+    """A bad value that is machine code: the program loaded a word from inside
+    a function as if the function were a data structure. A pointer meant for
+    an object holds a function's address instead (type confusion)."""
+    if sig.get("signo") not in (7, 11):
+        return None
+    ranges = _text_ranges()
+    fa = sig.get("fault_addr")
+    if fa and any(s <= fa < e for s, e in ranges):  # readable, so not among the bad values
+        values = [(fa, "fault address")] + list(values)
+    for v, why in values:
+        v &= MASK64
+        if v < 0x10000:
+            continue
+        needle = struct.pack("<Q", v)
+        # the access itself landed in code (`l->hits++` with l = a function)
+        hits = [v] if why == "fault address" and any(s <= v < e for s, e in ranges) else []
+        for start, end in ([] if hits else ranges):
+            if end - start > (64 << 20):
+                continue
+            try:
+                blob = gp._read(start, end - start)
+            except Exception:
+                continue
+            at = blob.find(needle)
+            while at >= 0 and len(hits) < 2:
+                hits.append(start + at)
+                at = blob.find(needle, at + 1)
+        if len(hits) != 1:  # absent, or too common to say where it came from
+            continue
+        try:
+            block = gdb.block_for_pc(hits[0])
+            while block is not None and block.function is None:
+                block = block.superblock
+        except RuntimeError:
+            block = None
+        if block is None:
+            continue
+        fstart = block.start
+        holder = _code_holder(user, fstart) if user else None
+        return {"value": v, "source": why, "code_addr": hits[0], "func": block.function.name,
+                "func_addr": fstart, "offset": hits[0] - fstart, "holder": holder}
+    return None
 
 
 def section_of(addr: int) -> Optional[str]:
@@ -1180,6 +1378,11 @@ def explain_crash(rerun: bool = True) -> dict:
             elif "fd overwrite" in i.message:
                 locs.setdefault(i.addr + 16, "free-list pointer was overwritten")
     report["suspect_locations"] = [{"addr": a, "reason": r} for a, r in locs.items()]
+    report["code_as_data"] = code_as_data(sig, values, user)
+    try:
+        report["null_operand"] = null_operand(user, sig.get("fault_addr", report["fault_addr_guess"])) if user else None
+    except Exception:
+        report["null_operand"] = None
 
     can = gp.can_restart() and gp.is_live()
     if rerun and smash and user and report["stack_arrays"] and can:
@@ -1449,11 +1652,43 @@ def _verdict(r: dict, h: Optional[heapmod.Heap] = None) -> Tuple[dict, List[dict
         if v is not None:
             return done(v["kind"], v["text"], [])
 
+    # K. a function's address used as a pointer to data (type confusion)
+    cd = r.get("code_as_data")
+    if cd:
+        fn = f"{cd['func']} (0x{cd['func_addr']:x})"
+        hold = cd.get("holder")
+        if hold:
+            text = (f"type confusion: `{hold['name']}` in {_site(hold['frame'])} refers to "
+                    f"the function {fn}, but the program used it as a data structure")
+        else:
+            text = (f"type confusion: a pointer to the function {fn} was used as a "
+                    f"data structure")
+        if cd["source"] == "fault address":
+            text += f"; the access at 0x{cd['value']:x} is {cd['offset']} bytes into its code"
+        else:
+            text += (f"; the bad {cd['source']} 0x{cd['value']:x} is machine code from "
+                     f"{cd['func']}+{cd['offset']}")
+        if not hold or _site(hold["frame"]) != _site(r["crash_site"]):
+            text += f"; crashed at {_site(r['crash_site'])}"
+        return done("type-confusion", text, [], pointer=(hold or {}).get("name"))
+
     # I. null pointer
     fa = r["signal"].get("fault_addr", r.get("fault_addr_guess"))
     if fa is not None and fa < 0x1000 and r["signal"]["signo"] in (7, 11):
+        no = r.get("null_operand")
         nulls = [p["name"] for p in r["pointers"] if p["used_at_crash"] and p["value"] == 0]
-        who = f" (`{nulls[0]}` is NULL)" if nulls else ""
+        small = [p for p in r["pointers"] if p["used_at_crash"] and 0 < p["value"] <= fa < p["value"] + 0x1000]
+        if no:
+            who = (f": `{no['expr']}` is NULL" if no["value"] == 0
+                   else f": `{no['expr']}` is 0x{no['value']:x}, not a valid pointer")
+            if no.get("index"):
+                who += f" (indexed with `{no['index'][0]}` = {no['index'][1]})"
+        elif nulls:
+            who = f" (`{nulls[0]}` is NULL)"
+        elif small:
+            who = f": `{small[0]['name']}` is 0x{small[0]['value']:x}, not a valid pointer"
+        else:
+            who = ""
         return done("null-deref", f"null pointer dereference at {_site(r['crash_site'])}{who}", [])
 
     # J. a pointer far outside the block it came from (bad index or offset)

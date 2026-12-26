@@ -232,6 +232,7 @@ KIND_TITLE = {
     "memory-corruption": "memory corruption",
     "control-flow-hijack": "function pointer overwritten",
     "out-of-bounds": "out-of-bounds access",
+    "type-confusion": "type confusion (code used as data)",
     "stack-exhaustion": "stack exhaustion (runaway recursion)",
     "unknown": "crash",
 }
