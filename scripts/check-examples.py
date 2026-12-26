@@ -2,6 +2,8 @@
 """Build every examples/*.c, crash it under GDB + whydbg, check the verdict.
 
 Each example declares the expected verdict in its first line:  // expect: <kind>
+(the `why trace` verdict), and optionally `// instant: <kind>` for `why explain`.
+WHYDBG_MODE=trace checks `why trace`; the default checks the instant `why explain`.
 Run inside the Linux dev container (see scripts/check-examples.sh).
 """
 
@@ -13,6 +15,8 @@ import subprocess
 import sys
 import time
 
+# `explain`: the instant verdict from the stopped process; `trace`: re-run and track
+MODE = os.environ.get("WHYDBG_MODE", "explain")
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BUILD = os.path.join(ROOT, "build")
 
@@ -33,7 +37,7 @@ def run(src: str) -> dict:
             ["gdb", "-q", "-nx", "-batch",
              "-ex", "set debuginfod enabled off",
              "-x", os.path.join(ROOT, "src/whydbg/gdbinit.py"),
-             "-ex", "why run", "-ex", "why explain --json", exe],
+             "-ex", "run", "-ex", f"why {MODE} --json", exe],
             capture_output=True, text=True, timeout=300,
         ).stdout
     except subprocess.TimeoutExpired:
@@ -57,10 +61,16 @@ def main() -> int:
         if only and not any(o in src for o in only):
             continue
         with open(src) as fh:
-            m = re.match(r"//\s*expect:\s*(\S+)", fh.readline())
+            head = fh.read(400)
+        m = re.match(r"//\s*expect:\s*(\S+)", head)
         if not m:
             continue
         want = m.group(1)
+        # `// instant: <kind>`: what memory alone can say, when it is less
+        # than the traced verdict (the freed block was already reused)
+        inst = re.search(r"^//\s*instant:\s*(\S+)", head, re.M)
+        if MODE == "explain" and inst:
+            want = inst.group(1)
         r = run(src)
         got = (r.get("verdict") or {}).get("kind", "error")
         ok = got == want

@@ -9,7 +9,8 @@ build/realbugs and installs nothing system-wide):
       -v "$PWD":/work -w /work whydbg-dev python3 scripts/check-realbugs.py
 
 Each case lists the verdict and the facts the explanation must contain.
-`miss` marks cases whydbg does not explain yet (reported, not failed).
+`miss` marks cases whydbg does not explain yet (reported, not failed). Cases are
+checked with `why trace` unless they set "mode": "explain" (the instant `why`).
 """
 
 import json
@@ -60,7 +61,10 @@ CASES = [
         "build": f"make -s build=debug HAVE_READLINE=no XCFLAGS='{CFLAGS}' build/debug/mujs >/dev/null 2>&1",
         "argv": ["build/debug/mujs", os.path.join(ROOT, "examples/realbugs/mujs/CVE-2020-24343.js")],
         "kind": "use-after-free",
-        "facts": ["jsG_freefunction"],  # freed by the garbage collector
+        # 56,000 heap calls: `why trace` under breakpoint tracking takes minutes,
+        # the instant verdict already names the freed function table
+        "mode": "explain",
+        "facts": ["FT", "jsrun.c:1378", "tcache"],
     },
     {
         "name": "CVE-2014-6277 (bash, Shellshock follow-up)",
@@ -130,11 +134,11 @@ def fetch(case: dict) -> str:
     return src
 
 
-def explain(src: str, argv: list, env: dict = None) -> dict:
+def explain(src: str, argv: list, env: dict = None, mode: str = "trace") -> dict:
     args = " ".join(shlex.quote(a) for a in argv[1:])
     out = subprocess.run(
         ["gdb", "-q", "-nx", "-batch", "-x", os.path.join(ROOT, "src/whydbg/gdbinit.py"),
-         "-ex", f"set args {args}", "-ex", "run", "-ex", "why explain --json", argv[0]],
+         "-ex", f"set args {args}", "-ex", "run", "-ex", f"why {mode} --json", argv[0]],
         cwd=src, capture_output=True, text=True, timeout=600,
         env=dict(os.environ, PYTHONPATH=os.path.join(ROOT, "src"), **(env or {}))).stdout
     start = out.find('{"signal"')  # the report, not program output that has braces
@@ -150,7 +154,7 @@ def main() -> int:
         t = time.time()
         try:
             src = fetch(case)
-            r = explain(src, case["argv"], case.get("env"))
+            r = explain(src, case["argv"], case.get("env"), case.get("mode", "trace"))
             text = json.dumps(r)
             kind = r["verdict"]["kind"]
             good = kind == case["kind"] and all(f in text for f in case["facts"])

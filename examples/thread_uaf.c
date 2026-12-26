@@ -1,4 +1,5 @@
 // expect: use-after-free
+// instant: memory-corruption
 // A worker thread frees a job that the main thread still uses.
 #include <pthread.h>
 #include <stdio.h>

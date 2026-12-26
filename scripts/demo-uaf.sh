@@ -18,10 +18,10 @@ gcc -g -O0 -fno-omit-frame-pointer -o build/uaf examples/uaf.c
 gdb -q -nx -batch \
   -ex "set debuginfod enabled off" \
   -x src/whydbg/gdbinit.py \
-  -ex "why track on" \
   -ex run \
+  -ex "why" \
+  -ex "why trace" \
   -ex "frame function main" \
-  -ex "why explain" \
   -ex "why graph u" \
   -ex "why summary" \
   -ex "why chunk u" \

@@ -26,7 +26,7 @@ def main() -> int:
         os.execvp("gdb", ["gdb", "-q", "-nx", "-ex", "set confirm off",
                           "-ex", "set debuginfod enabled off",
                           "-x", "src/whydbg/gdbinit.py", "-ex", "why track on",
-                          "-ex", "run", "-ex", "why tui", "build/uaf"])
+                          "-ex", "run", "-ex", "why tui --trace", "build/uaf"])
     import fcntl, struct, termios
     fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", ROWS, COLS, 0, 0))
 
@@ -65,7 +65,7 @@ def main() -> int:
     os.write(fd, b"quit\n")
     pump(1)
     checks = [ok, "USE AFTER FREE" in first, ("write 0x4242424242424242" in first or "wrote \"BBBBBBBB\"" in first),
-              "history of this chunk" in second, "write_note (uaf.c:34)" in second]
+              "history of this chunk" in second, "write_note (uaf.c:35)" in second]
     print("checks:", checks)
     return 0 if all(checks) else 1
 
@@ -78,7 +78,7 @@ def explore(program: str, keys) -> int:
     if pid == 0:
         os.environ.update(TERM="xterm-256color")
         os.execvp("gdb", ["gdb", "-q", "-nx", "-ex", "set confirm off", "-x", "src/whydbg/gdbinit.py",
-                          "-ex", "run", "-ex", "why tui", program])
+                          "-ex", "run", "-ex", "why tui --trace", program])
     import fcntl, struct, termios
     fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", ROWS, COLS, 0, 0))
 

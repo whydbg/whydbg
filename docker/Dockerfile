@@ -8,8 +8,8 @@ RUN apt-get update \
       gdb gcc g++ libc6-dev libc6-dbg python3 python3-pytest python3-venv make ca-certificates \
  && rm -rf /var/lib/apt/lists/*
 
-# MCP server deps live in a venv; GDB's embedded Python does not need them.
-RUN python3 -m venv /opt/venv && /opt/venv/bin/pip install --no-cache-dir -q "mcp>=1.2" pyte
+# pyte drives the terminal-view test; GDB's embedded Python does not need it.
+RUN python3 -m venv /opt/venv && /opt/venv/bin/pip install --no-cache-dir -q pyte
 ENV PYTHONPATH=/work/src
 
 WORKDIR /work

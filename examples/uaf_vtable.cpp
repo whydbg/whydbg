@@ -1,4 +1,5 @@
 // expect: use-after-free
+// instant: memory-corruption
 // A virtual call through a deleted object whose memory now holds a string.
 #include <cstdio>
 #include <cstdlib>

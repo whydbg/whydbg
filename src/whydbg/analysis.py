@@ -544,8 +544,6 @@ class _WriteWatch(gdb.Breakpoint):
     def stop(self):
         if not self.record:
             return False
-        from whydbg import fasttrack
-        fasttrack.sync()  # after_seq below counts the heap events so far
         new = self._value()
         frames = stack(12)
         user = first_user(frames)
@@ -1178,9 +1176,6 @@ def _rerun_stepped(addrs: List[int], start_seq: int, reason: str = "") -> dict:
                 return {"ok": False, "error": f"re-run diverged before event #{s0}"}
             watches = [_WriteWatch(a, writes) for a in addrs]
             gp.STOP_AT_SEQ = s1
-            from whydbg import fasttrack
-            if fasttrack.ENABLED:
-                fasttrack.arm(s1)
             try:
                 with gp.quiet():
                     gdb.execute("continue", to_string=True)
@@ -1258,7 +1253,6 @@ def ensure_tracked() -> bool:
     deterministic program."""
     if gp.TRACKER.events or not gp.can_restart() or not gp.is_live():
         return False
-    from whydbg import fasttrack
     gp.track_on()
     if gp._BREAKPOINTS and all(getattr(b, "pending", False) for b in gp._BREAKPOINTS):
         return False  # no malloc/free symbols (static, stripped): nothing to track
@@ -1267,15 +1261,6 @@ def ensure_tracked() -> bool:
     gp._reset_inflight()
     with gp.quiet():
         gp.launch()
-    if fasttrack.ENABLED and not fasttrack.active():
-        # LD_PRELOAD did not take (setuid program, custom loader): breakpoints
-        fasttrack.disable()
-        gp.track_slow()
-        gp.note("the preload shim did not load: re-running with breakpoint tracking")
-        gp.TRACKER.clear()
-        gp._reset_inflight()
-        with gp.quiet():
-            gp.launch()
     return True
 
 
@@ -1735,7 +1720,7 @@ def _verdict(r: dict, h: Optional[heapmod.Heap] = None) -> Tuple[dict, List[dict
             text += f" (could not re-run to find the writer: {r['rerun']['error']})"
         return done("control-flow-hijack", text, steps, slot=slot)
 
-    # H. no allocation history (core dump, or tracking failed): read the heap as it is
+    # H. no allocation history (the instant `why`, or a core dump): read the heap as it is
     if h is not None and not gp.TRACKER.events:
         v = _verdict_from_memory(r, h)
         if v is not None:
@@ -1815,9 +1800,65 @@ def _data_owner(h: heapmod.Heap, addr: int) -> Optional[heapmod.Chunk]:
     return None
 
 
+def _free_chunk(h: heapmod.Heap, addr: int) -> Optional[heapmod.Chunk]:
+    """The free chunk (in a bin, or marked free) whose user data covers addr."""
+    c = _data_owner(h, addr)
+    return c if c is not None and c.state == "free" else None
+
+
+def _where_free(c: heapmod.Chunk) -> str:
+    return f"in {c.bins[0]}" if c.bins else "free"
+
+
+def _freed_operand(r: dict) -> Optional[Tuple[str, int]]:
+    """The argument of the free() call on the crash line: `free(p->buf)`."""
+    m = re.search(r"\b(?:free|delete(?:\s*\[\s*\])?)\s*\(?\s*([^;()]+?)\s*\)?\s*;", r.get("crash_line") or "")
+    if not m:
+        return None
+    expr = m.group(1)
+    try:
+        frame = gdb.newest_frame()
+        while frame is not None and not is_user(frame):
+            frame = frame.older()
+        if frame is None:
+            return None
+        old = gdb.selected_frame()
+        frame.select()
+        try:
+            v = int(gdb.parse_and_eval(expr)) & MASK64
+        finally:
+            old.select()
+    except (gdb.error, RuntimeError):
+        return None
+    return expr, v
+
+
+def _used_pointers(r: dict, callers: int = 4):
+    """(pointer, " in SITE" or "") used on the crash line, then on the current
+    line of each caller (a function handed freed memory down)."""
+    for p in r["pointers"]:
+        if p["used_at_crash"]:
+            yield p, ""
+    try:
+        f = gdb.newest_frame()
+        while f is not None and not is_user(f):
+            f = f.older()
+        for _ in range(callers):
+            f = f.older() if f is not None else None
+            if f is None or not is_user(f):
+                return
+            for p in pointer_locals(f):
+                if p["used_at_crash"]:
+                    yield p, f" in {_site(frame_of(f).to_dict())}"
+    except gdb.error:
+        return
+
+
 def _verdict_from_memory(r: dict, h: heapmod.Heap) -> Optional[dict]:
-    live_hint = ("" if gp.can_restart() and gp.is_live() else
-                 " Run the program under whydbg (`run`, then `why explain`) to see who wrote it.")
+    live_hint = (" `why trace` re-runs it to find where it was allocated, freed and overwritten."
+                 if gp.can_restart() and gp.is_live() else "")
+    site = _site(r["crash_site"])
+    msg = r["abort_message"] or ""
     # Corrupted chunk header: the chunk just before it overflowed.
     for i in r["heap_issues"]:
         if "corrupt chunk size" not in i["message"]:
@@ -1833,6 +1874,53 @@ def _verdict_from_memory(r: dict, h: heapmod.Heap) -> Optional[dict]:
         if r["abort_message"]:
             text += f"; glibc then aborted: \"{r['abort_message']}\""
         return {"kind": "heap-overflow", "text": text + "." + live_hint}
+    # glibc's own checks name the bug
+    if "double free detected" in msg or "(fasttop)" in msg:
+        fo = _freed_operand(r)
+        what = f"`{fo[0]}` (0x{fo[1]:x})" if fo else "a pointer"
+        c = _data_owner(h, fo[1]) if fo else None
+        where = f"; its chunk is already {_where_free(c)}" if c is not None and c.state == "free" else ""
+        return {"kind": "double-free",
+                "text": f"double free: {site} frees {what} a second time{where}; glibc aborted: \"{msg}\"."
+                        + live_hint}
+    if "invalid pointer" in msg:
+        fo = _freed_operand(r)
+        what = "the pointer"
+        if fo:
+            expr, v = fo
+            sp = int(gdb.parse_and_eval("$sp")) & MASK64
+            inside = _data_owner(h, v)
+            if abs(v - sp) < (8 << 20):
+                what = f"`{expr}` = 0x{v:x} is a stack address, not heap memory"
+            elif inside is not None and v != inside.user:
+                what = (f"`{expr}` = 0x{v:x} is {v - inside.user} bytes into the block at "
+                        f"0x{inside.user:x} (free needs 0x{inside.user:x})")
+            else:
+                what = f"`{expr}` = 0x{v:x} is not an address malloc returned"
+        return {"kind": "invalid-free",
+                "text": f"invalid free at {site}: {what}; glibc aborted: \"{msg}\"."}
+    # A pointer the crash used points into a chunk that is free now
+    for p, held in _used_pointers(r):
+        c = _free_chunk(h, p["value"])
+        if c is not None:
+            return {"kind": "use-after-free",
+                    "text": f"use-after-free: `{p['name']}`{held} points into the {c.size - 8}-byte block at "
+                            f"0x{c.user:x}, which is free ({_where_free(c)}), and {site} used it."
+                            + live_hint}
+    # The bad value was read out of a free chunk (free() put a list pointer there)
+    for loc in r["suspect_locations"]:
+        if not loc["reason"].startswith("holds the bad"):
+            continue
+        c = _free_chunk(h, loc["addr"])
+        if c is None:
+            continue
+        bad = next((b for b in r["bad_values"]), None)
+        src = bad["source"] if bad else "bad value"
+        meta = " (free() stored its list pointer there)" if loc["addr"] - c.user < 16 else ""
+        return {"kind": "use-after-free",
+                "text": f"use-after-free: the {src} 0x{bad['value'] if bad else 0:x} was read from offset "
+                        f"+{loc['addr'] - c.user} of the block at 0x{c.user:x}, which is free "
+                        f"({_where_free(c)}){meta}; crashed at {site}." + live_hint}
     # Bad value stored inside a heap block that a pointer used at the crash points to.
     for loc in r["suspect_locations"]:
         c = _data_owner(h, loc["addr"])
@@ -1852,18 +1940,26 @@ def _verdict_from_memory(r: dict, h: heapmod.Heap) -> Optional[dict]:
 
 
 def crash_hint() -> str:
-    """One or two lines printed when the program crashes."""
+    """Printed when the program crashes: the instant verdict, from the stopped
+    process alone (nothing is re-run)."""
     sig = signal_info()
     name = sig.get("name", "crash")
-    tail = f"{gp.DIM}whydbg ▸ `why explain` finds the write that caused it · `why tui` browses it{gp.RESET}"
-    if not gp.TRACKER.events:
-        return f"{gp.DIM}whydbg ▸ {name}: `why explain` re-runs it with heap tracking and finds out why{gp.RESET}"
-    r = explain_crash(rerun=False)
+    try:
+        r = explain_crash(rerun=False)
+    except Exception:
+        r = None
+    tail = (f"{gp.DIM}whydbg ▸ `why` explains · `why trace` re-runs to find the bad write"
+            f" · `why tui` browses it{gp.RESET}")
+    if not r or r["verdict"]["kind"] == "unknown":
+        return (f"{gp.DIM}whydbg ▸ {name}: no verdict from memory alone; "
+                f"`why trace` re-runs it to find out{gp.RESET}")
     v = r["verdict"]
-    if v["kind"] == "unknown":
-        return tail
-    title = KIND_TITLE.get(v["kind"], v["kind"])
-    return f"{gp.RED}{gp.BOLD}✖ {title}{gp.RESET} {gp.DIM}(probably){gp.RESET}\n{tail}"
+    title = KIND_TITLE.get(v["kind"], v["kind"]).upper()
+    body = tl.verdict_body(v)
+    width = _width() - 4
+    if len(body) > width:
+        body = body[: width - 1] + "…"
+    return f"{gp.RED}{gp.BOLD}✖ {title}{gp.RESET}  {body}\n{tail}"
 
 
 KIND_TITLE = tl.KIND_TITLE

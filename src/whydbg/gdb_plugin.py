@@ -92,7 +92,7 @@ def _read(addr: int, size: int) -> bytes:
     return gdb.selected_inferior().read_memory(addr, size).tobytes()
 
 
-SYSTEM_LIBS = ("libc.", "libc-", "ld-", "libstdc++", "libgcc", "libpthread", "whydbg_shim")
+SYSTEM_LIBS = ("libc.", "libc-", "ld-", "libstdc++", "libgcc", "libpthread")
 
 
 def is_system_frame(f: "gdb.Frame") -> bool:
@@ -333,18 +333,6 @@ def _create_breakpoints() -> None:
 
 
 def track_on() -> None:
-    """Fast tracking through the LD_PRELOAD shim when it can be used (applies
-    from the next run), else breakpoints on the allocator."""
-    from whydbg import fasttrack
-    if _BREAKPOINTS or fasttrack.ENABLED:
-        return
-    if fasttrack.enable():
-        return
-    track_slow()
-
-
-def track_slow() -> None:
-    """Breakpoint tracking: works on any target with malloc symbols, slowly."""
     if _BREAKPOINTS:
         return
     gdb.events.exited.connect(_reset_inflight)
@@ -356,13 +344,10 @@ def track_slow() -> None:
 
 
 def tracking() -> bool:
-    from whydbg import fasttrack
-    return fasttrack.ENABLED or bool(_BREAKPOINTS)
+    return bool(_BREAKPOINTS)
 
 
 def track_off() -> None:
-    from whydbg import fasttrack
-    fasttrack.disable()
     while _BREAKPOINTS:
         _BREAKPOINTS.pop().delete()
 
@@ -448,18 +433,12 @@ def can_restart() -> bool:
 def launch() -> None:
     """Re-run the program from the beginning until it stops; its output is
     hidden (the user saw it on the first run)."""
-    from whydbg import fasttrack
     tty = gdb.parameter("inferior-tty") or ""
     gdb.execute("set inferior-tty /dev/null", to_string=True)
-    if fasttrack.ENABLED:
-        fasttrack.launch_env(STOP_AT_SEQ, bool(PROBES))
     try:
         gdb.execute("run", to_string=True)
     finally:
         gdb.execute(f"set inferior-tty {tty}" if tty else "set inferior-tty", to_string=True)
-        if fasttrack.ENABLED:
-            fasttrack.clear_launch_env()
-            fasttrack.sync()
 
 
 STOP_ID = 0  # bumps on every stop; a cached report is valid while it is unchanged
@@ -470,11 +449,6 @@ def _on_stop(event) -> None:
     global LAST_SIGNAL, STOP_ID
     STOP_ID += 1
     LAST_SIGNAL = event.stop_signal if isinstance(event, gdb.SignalEvent) else None
-    try:
-        from whydbg import fasttrack
-        fasttrack.sync()
-    except Exception:
-        pass
     if _QUIET or not HINTS or LAST_SIGNAL not in CRASH_SIGNALS:
         return
     _print_hint()
@@ -646,10 +620,20 @@ def cmd_events(n: int) -> None:
 # ------------------------------------------------------------------ commands
 
 class WhyCommand(gdb.Command):
-    """whydbg: ask your debugger why. Subcommands: track, heap, chunk, events."""
+    """whydbg: ask your debugger why the program crashed.
+
+    why            the verdict, instantly (same as `why explain`)
+    why trace      re-run with heap tracking to find the bad write
+    why tui        browse the crash and the heap in a full-screen view
+    why heap, why chunk <addr>, why events, why report, ..."""
 
     def __init__(self):
         super().__init__("why", gdb.COMMAND_USER, prefix=True)
+
+    def invoke(self, arg, from_tty):
+        if arg.strip():
+            raise gdb.GdbError(f"whydbg: unknown subcommand `{arg.strip()}`; `help why` lists them")
+        gdb.execute("why explain", from_tty)
 
 
 class WhyTrack(gdb.Command):
@@ -662,9 +646,7 @@ class WhyTrack(gdb.Command):
         arg = arg.strip() or "on"
         if arg == "on":
             track_on()
-            from whydbg import fasttrack
-            how = " (fast, from the next run)" if fasttrack.ENABLED else ""
-            print(f"whydbg: tracking malloc/calloc/realloc/free{how}")
+            print("whydbg: tracking malloc/calloc/realloc/free")
         elif arg == "off":
             track_off()
             print("whydbg: tracking off")
@@ -721,10 +703,11 @@ def _hexify(o):
 
 
 class WhyExplain(gdb.Command):
-    """why explain [--json] [--no-rerun]: explain why the program crashed.
+    """why explain [--json]: why the program crashed, from the stopped process alone.
 
-    Finds the bad value and corrupted heap metadata, then re-runs the program
-    with watchpoints to find who wrote them (needs `why track on` from the start)."""
+    Instant: reads registers, locals and the glibc heap; never re-runs the
+    program. `why trace` re-runs it to find where memory was allocated, freed
+    and overwritten."""
 
     def __init__(self):
         super().__init__("why explain", gdb.COMMAND_USER)
@@ -732,7 +715,23 @@ class WhyExplain(gdb.Command):
     def invoke(self, arg, from_tty):
         from whydbg import analysis
         flags, _ = _split_flags(arg)
-        r = analysis.explain_crash(rerun="--no-rerun" not in flags)
+        r = analysis.explain_crash(rerun=False)
+        print(_hexify(r) if "--json" in flags else analysis.format_report(r))
+
+
+class WhyTrace(gdb.Command):
+    """why trace [--json]: re-run the program with heap tracking and watchpoints.
+
+    Finds where the bad memory was allocated, freed and overwritten. Runs the
+    program again from the start (GDB disables ASLR, so addresses repeat)."""
+
+    def __init__(self):
+        super().__init__("why trace", gdb.COMMAND_USER)
+
+    def invoke(self, arg, from_tty):
+        from whydbg import analysis
+        flags, _ = _split_flags(arg)
+        r = analysis.explain_crash(rerun=True)
         print(_hexify(r) if "--json" in flags else analysis.format_report(r))
 
 
@@ -819,7 +818,7 @@ class WhyGraph(gdb.Command):
 
 
 class WhyReport(gdb.Command):
-    """why report [path] [--no-rerun]: write an HTML memory map + timeline (default whydbg-report.html)."""
+    """why report [path] [--trace]: write an HTML memory map + timeline (default whydbg-report.html)."""
 
     def __init__(self):
         super().__init__("why report", gdb.COMMAND_USER, gdb.COMPLETE_FILENAME)
@@ -828,12 +827,12 @@ class WhyReport(gdb.Command):
         from whydbg import analysis
         flags, rest = _split_flags(arg)
         path = analysis.write_report(rest[0] if rest else "whydbg-report.html",
-                                     rerun="--no-rerun" not in flags)
+                                     rerun="--trace" in flags)
         print(f"whydbg: report written to {path}")
 
 
 class WhyTui(gdb.Command):
-    """why tui [--no-rerun]: full-screen terminal view of the crash.
+    """why tui [--trace]: full-screen terminal view of the crash.
 
     Cause chain, heap map over time, events and details. Arrow keys move
     through time, n/p jump between cause-chain steps, q returns to GDB."""
@@ -844,171 +843,8 @@ class WhyTui(gdb.Command):
     def invoke(self, arg, from_tty):
         from whydbg import analysis, tui
         flags, _ = _split_flags(arg)
-        data = analysis.report_data(rerun="--no-rerun" not in flags)
+        data = analysis.report_data(rerun="--trace" in flags)
         tui.show(data)
-
-
-def _plain_args(argstr: str) -> List[str]:
-    """Program arguments from a `run`-style string, without shell redirections."""
-    import shlex
-    out, skip = [], False
-    for tok in shlex.split(argstr or ""):
-        if skip:
-            skip = False
-            continue
-        if tok in ("<", ">", "2>", ">>", "2>&1"):
-            skip = tok != "2>&1"
-            continue
-        if tok.startswith(("<", ">", "2>")):
-            continue
-        out.append(tok)
-    return out
-
-
-def start_program(arg: str = "", from_tty: bool = False, capture: bool = False) -> None:
-    """First run of the program (output to the terminal)."""
-    gdb.execute(f"run {arg}" if arg.strip() else "run", from_tty, to_string=capture)
-
-
-class WhyRun(gdb.Command):
-    """why run [args]: same as `run` (kept for scripts that used it)."""
-
-    def __init__(self):
-        super().__init__("why run", gdb.COMMAND_RUNNING, gdb.COMPLETE_FILENAME)
-
-    def invoke(self, arg, from_tty):
-        start_program(arg, from_tty)
-
-
-def _prompt(_current) -> str:
-    # \001/\002 tell readline the escapes take no room
-    return "\001\033[1;36m\002whydbg❯\001\033[0m\002 "
-
-
-class WhyAuto(gdb.Command):
-    """why auto [program [args]]: run, explain the crash, then offer the next step.
-
-    What the `whydbg` launcher runs. The program's output shows live; GDB's own
-    messages are hidden."""
-
-    def __init__(self):
-        super().__init__("why auto", gdb.COMMAND_RUNNING, gdb.COMPLETE_FILENAME)
-
-    def invoke(self, arg, from_tty):
-        import json
-        import shlex
-        from whydbg import __version__, analysis
-        argv = shlex.split(arg) if arg.strip() else json.loads(os.environ.get("WHYDBG_ARGV", "[]"))
-        if argv:
-            gdb.execute(f"file {shlex.quote(argv[0])}", to_string=True)
-            redir = ("<", ">", ">>", "2>", "2>&1")
-            gdb.execute("set args " + " ".join(a if a in redir else shlex.quote(a) for a in argv[1:]),
-                        to_string=True)
-        program = gdb.current_progspace().filename
-        if not program:
-            raise gdb.GdbError("usage: why auto <program> [args]")
-        gdb.prompt_hook = _prompt
-        name = os.path.basename(program)
-        shown = [a for k, a in enumerate(argv[1:]) if a not in ("<",) and (k == 0 or argv[k] != "<")]
-        print(f"\n {BOLD}{CYAN}whydbg{RESET} {DIM}{__version__}{RESET}  {BOLD}{name}{RESET}"
-              f" {DIM}{' '.join(shown)}{RESET}")
-        print(f" {DIM}{'─' * 3} program output {'─' * 40}{RESET}")
-        import sys as _sys
-        _sys.stdout.flush()  # before the program writes to the same terminal
-        cps = _mute(True)
-        global _QUIET
-        _QUIET += 1  # no crash hint: the full explanation follows
-        try:
-            start_program(capture=True)
-        except gdb.error as e:
-            print(f" {RED}✖ could not start {name}: {e}{RESET}")
-            return
-        finally:
-            _QUIET -= 1
-            _unmute(cps)
-        print(f" {DIM}{'─' * 59}{RESET}")
-        if not analysis.signal_info():
-            code = _exit_code()
-            if code is None:
-                print(f" {YELLOW}■ {name} stopped (not a crash){RESET}")
-            elif code == 0:
-                print(f" {GREEN}✔ {name} exited normally{RESET}  {DIM}no crash to explain{RESET}")
-            else:
-                print(f" {YELLOW}■ {name} exited with code {code}{RESET}  {DIM}no crash to explain{RESET}")
-            _menu(crashed=False)
-            return
-        r = analysis.explain_crash(True)
-        print(analysis.format_report(r, footer=False))
-        _menu(crashed=True)
-
-
-def _exit_code() -> Optional[int]:
-    try:
-        v = gdb.parse_and_eval("$_exitcode")
-        return None if v.type.code == gdb.TYPE_CODE_VOID else int(v)
-    except gdb.error:
-        return None
-
-
-def _read_key(prompt: str) -> str:
-    """One keypress (no Enter needed) on a terminal; a line otherwise."""
-    import sys
-    import termios
-    import tty
-    sys.stdout.write(prompt)
-    sys.stdout.flush()
-    try:
-        fd = sys.stdin.fileno()
-        old = termios.tcgetattr(fd)
-    except (termios.error, ValueError, OSError):
-        try:
-            return input().strip().lower()
-        except (EOFError, KeyboardInterrupt):
-            return "q"
-    try:
-        tty.setcbreak(fd)
-        ch = os.read(fd, 1).decode("utf-8", "replace")
-    except KeyboardInterrupt:
-        ch = "q"
-    finally:
-        termios.tcsetattr(fd, termios.TCSADRAIN, old)
-    if ch in ("\x03", "\x04", ""):  # Ctrl-C, Ctrl-D, EOF
-        ch = "q"
-    print(ch if ch.isprintable() else "")
-    return ch.strip().lower()
-
-
-def _menu(crashed: bool) -> None:
-    keys = ([("t", "browse it (TUI)"), ("r", "save HTML report")] if crashed else []) + \
-           [("g", "GDB prompt"), ("q", "quit")]
-    line = "   ".join(f"{BOLD}{CYAN}{k}{RESET} {v}" for k, v in keys)
-    while True:
-        print(f"\n   {line}")
-        choice = _read_key(f"{BOLD}{CYAN}   ❯ {RESET}")
-        if choice in ("q", "quit", "exit"):
-            gdb.execute("set confirm off", to_string=True)
-            if analysis_live():
-                gdb.execute("kill", to_string=True)
-            gdb.execute("quit")
-        if not choice:
-            continue
-        if choice == "g":
-            print(f"   {DIM}GDB commands work here; `help why` lists whydbg's. `q` quits.{RESET}")
-            return
-        if crashed and choice == "t":
-            gdb.execute("why tui")
-        elif crashed and choice == "r":
-            from whydbg import analysis
-            name = os.path.basename(gdb.current_progspace().filename or "program")
-            path = analysis.write_report(f"whydbg-{name}.html")
-            print(f"   {GREEN}✔{RESET} saved {path}  {DIM}(open it in a browser){RESET}")
-
-
-def analysis_live() -> bool:
-    try:
-        return is_live()
-    except Exception:
-        return False
 
 
 class WhyHints(gdb.Command):
@@ -1031,14 +867,13 @@ def register() -> None:
     WhyChunk()
     WhyEvents()
     WhyExplain()
+    WhyTrace()
     WhyWhoWrote()
     WhySummary()
     WhyGraph()
     WhyReport()
     WhyTui()
     WhyHints()
-    WhyRun()
-    WhyAuto()
     try:  # `whydbg explain` works too
         gdb.execute("alias whydbg = why", to_string=True)
     except gdb.error:

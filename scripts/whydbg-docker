@@ -1,11 +1,10 @@
 #!/usr/bin/env bash
-# Development helper: run the `whydbg` CLI inside the Linux dev container, on
-# the current directory. whydbg itself is Linux-only; this is for working on
-# it from macOS (Apple Silicon runs arm64 Linux binaries natively here).
+# Development helper: GDB with whydbg loaded, inside the Linux dev container,
+# on the current directory. whydbg is Linux-only; this is for working on it
+# from macOS (Apple Silicon runs arm64 Linux binaries natively here).
 #
-#   scripts/whydbg-docker prog.c [args...]
-#   scripts/whydbg-docker triage prog.c crashes/
-#   scripts/whydbg-docker            plain GDB with whydbg loaded
+#   scripts/whydbg-docker ./prog [args...]
+#   scripts/whydbg-docker            GDB with whydbg loaded, no program
 set -euo pipefail
 
 REPO="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
@@ -17,11 +16,8 @@ if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
 fi
 
 tty_flags=(-i); [[ -t 0 && -t 1 ]] && tty_flags=(-it)
-if [[ $# -eq 0 ]]; then
-  cmd=(gdb -q -x /opt/whydbg/src/whydbg/gdbinit.py)
-else
-  cmd=(python3 -m whydbg.cli "$@")
-fi
+cmd=(gdb -q -x /opt/whydbg/src/whydbg/gdbinit.py)
+[[ $# -gt 0 ]] && cmd+=(--args "$@")
 exec docker run "${tty_flags[@]}" --rm --cap-add=SYS_PTRACE --security-opt seccomp=unconfined \
   -e TERM="${TERM:-xterm-256color}" -e PYTHONPATH=/opt/whydbg/src \
   -v "$REPO/src":/opt/whydbg/src:ro -v "$PWD":"$PWD" -w "$PWD" \

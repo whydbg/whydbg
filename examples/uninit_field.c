@@ -1,4 +1,5 @@
 // expect: uninitialized
+// instant: null-deref
 /* A config parser builds one entry per "key=value" line. Entries without a
  * '=' get a key but no value: new_entry() never sets `value` for them, and
  * printing the config later runs strlen on whatever malloc left there. */

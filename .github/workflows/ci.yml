@@ -28,31 +28,27 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends gdb gcc g++ libc6-dbg python3-venv
-      - name: Install whydbg
+      - name: Install test tools
         run: |
           python3 -m venv .venv
-          .venv/bin/pip install -q -e ".[mcp]" pyte pytest
-          .venv/bin/whydbg --version
-      - name: Bug examples get the right verdict
+          .venv/bin/pip install -q pyte pytest
+          mkdir -p build
+      - name: Instant verdicts (`why`, nothing re-run)
         run: .venv/bin/python scripts/check-examples.py
-      - name: Same verdicts with breakpoint tracking (no preload shim)
-        run: WHYDBG_SLOW_TRACKING=1 .venv/bin/python scripts/check-examples.py
-      - name: Crash triage groups by root cause
-        run: .venv/bin/python scripts/check-triage.py
-      - name: whydbg CLI end to end
-        run: |
-          .venv/bin/whydbg examples/uaf.c < /dev/null | tee build/cli.txt
-          grep -q "USE AFTER FREE" build/cli.txt
-      - name: MCP server end to end
+      - name: Traced verdicts (`why trace`)
+        run: WHYDBG_MODE=trace .venv/bin/python scripts/check-examples.py
+      - name: Loads in plain GDB from ~/.gdbinit
         run: |
           gcc -g -O0 -fno-omit-frame-pointer -o build/uaf examples/uaf.c
-          .venv/bin/python tests/integration/mcp_smoke.py
+          echo "source $PWD/src/whydbg/gdbinit.py" > build/gdbinit
+          gdb -q -batch -ix build/gdbinit -ex run -ex why build/uaf | tee build/plain.txt
+          grep -q "whydbg" build/plain.txt
       - name: Terminal view in a pseudo-terminal
         run: .venv/bin/python tests/integration/tui_smoke.py
       - name: HTML report
         run: |
           gdb -q -nx -batch -x src/whydbg/gdbinit.py -ex run \
-            -ex "why report build/uaf.html" build/uaf
+            -ex "why report build/uaf.html --trace" build/uaf
           grep -q use-after-free build/uaf.html
       - uses: actions/upload-artifact@v4
         if: always()
@@ -61,7 +57,7 @@ jobs:
           path: build/*.html
 
   realbugs:
-    # Vulnerable sudo and Lua releases, their public proofs of concept, at -O0 and -O2.
+    # Vulnerable releases (sudo, bash, jq, MuJS, Lua) and their public proofs of concept, at -O0 and -O2.
     strategy:
       fail-fast: false
       matrix:

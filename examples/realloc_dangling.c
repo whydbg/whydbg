@@ -1,4 +1,5 @@
 // expect: use-after-free
+// instant: memory-corruption
 // A tiny inventory. It crashes after a few items are added. Why?
 //
 //   whydbg prog.c

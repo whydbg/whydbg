@@ -1,4 +1,5 @@
 // expect: use-after-free
+// instant: memory-corruption
 // An unsubscribed listener is freed but stays in the registry.
 #include <stdio.h>
 #include <stdlib.h>

@@ -16,5 +16,4 @@ from whydbg import __version__  # noqa: E402
 from whydbg import gdb_plugin  # noqa: E402
 
 gdb_plugin.register()
-if not os.environ.get("WHYDBG_AUTO"):
-    print(f"whydbg {__version__} loaded: `run` (or `why run`), then `why explain` or `why tui`")
+print(f"whydbg {__version__} loaded: when the program crashes, `why` tells you why")

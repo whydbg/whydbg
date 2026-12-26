@@ -1,4 +1,5 @@
 // expect: use-after-free
+// instant: memory-corruption
 // Use-after-free demo: a dangling `user` pointer calls through memory
 // that a later allocation has overwritten.
 //

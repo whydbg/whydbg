@@ -1,4 +1,5 @@
 // expect: use-after-free
+// instant: memory-corruption
 // tinykv: a small in-memory key-value store with an open-addressing table.
 //
 // A "watch" keeps a pointer to a slot so it can fire a callback when the key

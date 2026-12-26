@@ -1,4 +1,5 @@
 // expect: use-after-free
+// instant: memory-corruption
 // A stale session pointer writes into memory that now belongs to the config.
 // The crash happens later, in config code that did nothing wrong.
 #include <stdio.h>

@@ -1,4 +1,5 @@
 // expect: use-after-free
+// instant: memory-corruption
 // A reference into a std::vector dangles after push_back reallocates it.
 #include <cstdio>
 #include <cstring>
