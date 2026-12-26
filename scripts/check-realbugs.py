@@ -1,0 +1,138 @@
+#!/usr/bin/env python3
+"""Real bugs in real programs: download the vulnerable release, build it with
+debug info, run the public proof of concept under whydbg, check the verdict.
+
+Run it as root in a disposable Linux machine or container (it builds into
+build/realbugs and installs nothing system-wide):
+
+    docker run --rm --cap-add=SYS_PTRACE --security-opt seccomp=unconfined \
+      -v "$PWD":/work -w /work whydbg-dev python3 scripts/check-realbugs.py
+
+Each case lists the verdict and the facts the explanation must contain.
+`miss` marks cases whydbg does not explain yet (reported, not failed).
+"""
+
+import json
+import os
+import shlex
+import subprocess
+import sys
+import tarfile
+import time
+import urllib.request
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+B = os.path.join(ROOT, "build", "realbugs")
+CFLAGS = "-g -O0 -fno-omit-frame-pointer"
+
+CASES = [
+    {
+        "name": "CVE-2021-3156 (sudo 'Baron Samedit')",
+        "url": "https://www.sudo.ws/dist/sudo-1.9.5p1.tar.gz",
+        "dir": "sudo-1.9.5p1",
+        # sudoers must be owned by root: keep it outside the (maybe bind-mounted) tree
+        "build": f"CFLAGS='{CFLAGS}' ./configure -q --prefix=$PWD/inst --sysconfdir=/tmp/whydbg-sudo"
+                 " >/dev/null && make -s -j$(nproc) >/dev/null 2>&1 && make -s install >/dev/null 2>&1",
+        "prepare": "mkdir -p /tmp/whydbg-sudo && echo 'root ALL=(ALL) ALL' > /tmp/whydbg-sudo/sudoers"
+                   " && chmod 440 /tmp/whydbg-sudo/sudoers && chown root:root /tmp/whydbg-sudo/sudoers",
+        "argv": ["inst/bin/sudoedit", "-s", "\\", "A" * 200],
+        "kind": "heap-overflow",
+        "facts": ["sudoers.c:974", "sudoers.c:960"],  # the copy loop, the user_args malloc
+    },
+    *[
+        {
+            "name": f"Lua {bug.rsplit('-', 1)[0]} bug {bug.rsplit('-', 1)[1]} ({title})",
+            "url": f"https://www.lua.org/ftp/lua-{bug.rsplit('-', 1)[0]}.tar.gz",
+            "dir": f"lua-{bug.rsplit('-', 1)[0]}",
+            "build": f"make -s -C src linux MYCFLAGS='{CFLAGS}' MYLIBS=-ldl >/dev/null 2>&1",
+            "poc": os.path.join(ROOT, "examples/realbugs/lua", bug + ".lua"),
+            "argv": ["src/lua", os.path.join(ROOT, "examples/realbugs/lua", bug + ".lua")],
+            "kind": kind, "facts": facts, **({"miss": miss} if miss else {}),
+        }
+        for bug, title, kind, facts, miss in [
+            ("5.2.1-1", "patterns can overflow the C stack", "stack-exhaustion", ["lstrlib.c"], None),
+            ("5.2.2-1", "Lua stack overflow in vararg functions", "heap-overflow", ["luaD_reallocstack"], None),
+            ("5.3.2-1", "metatable accesses its own freed field", "use-after-free", ["luaH_resize"], None),
+            ("5.3.5-4", "joining an upvalue with itself", "use-after-free", [], None),
+            ("5.4.0-2", "wrong stack limit entering a coroutine", "stack-exhaustion", ["luaD_call"], None),
+            ("5.4.0-11", "negation overflow in getlocal", "out-of-bounds",
+             ["-2147483648", "luaD_reallocstack"], None),
+            ("5.4.0-12", "line hook of a stripped function", "null-deref", ["changedline"], None),
+            ("5.4.3-7", "coroutine.resume C call counter", "stack-exhaustion", [], None),
+            ("5.4.4-4", "Lua stack overflow while handling an error", "heap-overflow",
+             ["luaD_reallocstack"], None),
+            ("5.4.4-9", "deep nesting of coroutine.close", "stack-exhaustion", ["luaB_close"], None),
+            ("5.4.6-8", "active lines of a vararg function without debug info", "null-deref",
+             ["nextline"], None),
+            ("5.4.4-11", "corrupted binary file", "out-of-bounds", [],
+             "reports the null dereference, not the missing size check"),
+            ("5.2.0-5", "internal values escape through the debug API", "use-after-free", [],
+             "reports the null dereference it ends in"),
+            ("5.4.3-11", "finalizer called with an invalid stack", "use-after-free", [],
+             "reports the null dereference it ends in, not the invalid stack"),
+            ("5.2.3-3", "chunk with too many lines", "heap-overflow", [], "no verdict"),
+            ("5.4.3-9", "Lua stack still active when closing a state", "use-after-free", [],
+             "no verdict"),
+        ]
+    ],
+]
+
+
+def fetch(case: dict) -> str:
+    src = os.path.join(B, case["dir"])
+    if not os.path.isdir(src):
+        os.makedirs(B, exist_ok=True)
+        tgz = os.path.join(B, os.path.basename(case["url"]))
+        if not os.path.exists(tgz):
+            urllib.request.urlretrieve(case["url"], tgz)
+        with tarfile.open(tgz) as tf:
+            tf.extractall(B)
+    if not os.path.exists(os.path.join(src, ".whydbg-built")):
+        subprocess.run(case["build"], shell=True, cwd=src, check=True)
+        open(os.path.join(src, ".whydbg-built"), "w").close()
+    if case.get("prepare"):
+        subprocess.run(case["prepare"], shell=True, cwd=src, check=True)
+    return src
+
+
+def explain(src: str, argv: list) -> dict:
+    args = " ".join(shlex.quote(a) for a in argv[1:])
+    out = subprocess.run(
+        ["gdb", "-q", "-nx", "-batch", "-x", os.path.join(ROOT, "src/whydbg/gdbinit.py"),
+         "-ex", f"set args {args}", "-ex", "run", "-ex", "why explain --json", argv[0]],
+        cwd=src, capture_output=True, text=True, timeout=600,
+        env=dict(os.environ, PYTHONPATH=os.path.join(ROOT, "src"))).stdout
+    start = out.find('{"signal"')  # the report, not program output that has braces
+    return json.JSONDecoder().raw_decode(out[start:])[0]
+
+
+def main() -> int:
+    only = sys.argv[1:]
+    ok = missed = failed = 0
+    for case in CASES:
+        if only and not any(o.lower() in case["name"].lower() for o in only):
+            continue
+        t = time.time()
+        try:
+            src = fetch(case)
+            r = explain(src, case["argv"])
+            text = json.dumps(r)
+            kind = r["verdict"]["kind"]
+            good = kind == case["kind"] and all(f in text for f in case["facts"])
+        except Exception as e:  # build or run failure
+            kind, good, r = f"error: {e}", False, {"verdict": {"text": ""}}
+        took = time.time() - t
+        status = "PASS" if good else ("MISS" if case.get("miss") else "FAIL")
+        print(f"{status}  {case['name']}  want={case['kind']} got={kind}  {took:.0f}s")
+        print(f"      {r['verdict']['text'][:300]}")
+        if status == "MISS":
+            print(f"      known: {case['miss']}")
+        ok += good
+        missed += status == "MISS"
+        failed += status == "FAIL"
+    print(f"\n{ok} explained, {missed} known misses, {failed} failed")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -104,6 +104,14 @@ def is_system_frame(f: "gdb.Frame") -> bool:
     return bool(sal.symtab and sal.symtab.filename.startswith(("/usr/include", "/usr/lib")))
 
 
+_WRAPPER_RE = re.compile(r"(?:^|_)(?:x|g_|[a-z]{0,6}_)?(?:m|c|re)?alloc_?$|^[a-z]+M_\w*(?:malloc|realloc)_?$|"
+                         r"^(?:x|safe_?|checked_?)(?:malloc|calloc|realloc|strdup)$", re.I)
+
+
+def _is_wrapper(frame) -> bool:
+    return bool(_WRAPPER_RE.search(_fname(frame)))
+
+
 def _caller_frames(start: "gdb.Frame") -> List[Frame]:
     """Frames above the allocator entry. Leading allocator, libstdc++ and
     system-header frames (operator new, std::allocator) are skipped so the
@@ -115,6 +123,10 @@ def _caller_frames(start: "gdb.Frame") -> List[Frame]:
         f = f.older()
     k = 0
     while k < len(raw) - 1 and (_fname(raw[k]) in ALLOC_FUNCS or is_system_frame(raw[k])):
+        k += 1
+    # The program's own allocator wrappers (xmalloc, l_alloc, luaM_malloc_,
+    # g_realloc): the call site that matters is the caller's.
+    while k < len(raw) - 1 and _is_wrapper(raw[k]):
         k += 1
     out: List[Frame] = []
     for f in raw[k:k + MAX_FRAMES]:

@@ -108,24 +108,60 @@ your own GDB, `run` then `why explain` does the same.
    them (or the function that owns a stack buffer). Every write is recorded with its
    source line and the pointers the writing function held.
 4. **Verdict.** use-after-free, heap-overflow, double-free, invalid-free,
-   stack-buffer-overflow, function pointer overwritten (control-flow hijack, also in
-   stripped binaries), null-deref, or unknown, with the cause chain in time order.
+   stack-buffer-overflow, out-of-bounds (with the index that sent the pointer there),
+   function pointer overwritten (control-flow hijack, also in stripped binaries),
+   stack exhaustion (with the recursion cycle), null-deref, or unknown, with the cause
+   chain in time order.
 
 No preparation is needed: `run` as usual. When the program crashes, whydbg prints a
 one-line verdict; `why explain` re-runs it with heap tracking if it was off.
 
-### Accuracy
+### Real bugs
 
-`examples/` holds 24 buggy programs (C and C++, threads, a stripped binary, a small
+`scripts/check-realbugs.py` downloads the vulnerable releases, builds them with debug
+info, runs the public proofs of concept and checks what whydbg says:
+
+| Bug | whydbg says |
+|---|---|
+| **CVE-2021-3156** sudo "Baron Samedit" | heap overflow: `set_cmnd (sudoers.c:974)` wrote past the end of the 203-byte block from `set_cmnd (sudoers.c:960)` (through `to`) |
+| Lua 5.4.0 #11, getlocal negation overflow | out of bounds: `pos` is 32 GiB before the Lua stack; the offset is `n` = -2147483648 times 16 bytes |
+| Lua 5.3.2 #1, metatable reads its own freed field | use after free: block from `setnodevector`, freed by `luaH_resize` |
+| Lua 5.4.4 #9, deep nesting of coroutine.close | stack exhaustion: recursion through `luaB_close` … `callclosemethod`, 31,912 frames |
+| Lua 5.2.2 #1 and 5.4.4 #4, Lua stack overflows | heap overflow past the block from `luaD_reallocstack` |
+
+Of the 16 Lua bugs on [lua.org/bugs](https://www.lua.org/bugs.html) whose example
+crashes a 64-bit build, whydbg names the right kind of bug for 11, reports only the
+null dereference a bug ends in for 3, and has no verdict for 2. Every case, including
+the misses, is in the script.
+
+```
+$ whydbg ./sudoedit -s '\' AAAA…
+
+ ✖ HEAP BUFFER OVERFLOW ─────────────────────────────────────────── SIGABRT
+
+   set_cmnd (sudoers.c:974) wrote past the end of the 203-byte block from
+   set_cmnd (sudoers.c:960) (through to) into the next chunk's header
+   (0xaaaaaaaeefe8, now 0x15041); glibc then aborted: "malloc(): corrupted top size"
+
+   the bad write: set_cmnd (sudoers.c:974)
+     972 │     if (from[0] == '\\' && !isspace((unsigned char)from[1]))
+     973 │         from++;
+   ▶ 974 │     *to++ = *from++;
+   crashed later in sudo_getgrouplist2_v1 (getgrouplist.c:94)
+```
+
+### Accuracy on the examples
+
+`examples/` holds 25 buggy programs (C and C++, threads, a stripped binary, a small
 key-value store where the bad write happens hundreds of heap events before the crash).
 Each declares the expected verdict; `scripts/check-examples.py` checks them, and CI runs
 them on x86-64 and aarch64 Linux.
 
 | Target | Correct verdicts |
 |---|---|
-| aarch64 Linux (native GDB) | 24/24 |
+| aarch64 Linux (native GDB) | 25/25 |
 
-These are programs written for the test, not a sample of real-world bugs.
+These are programs written for the test; the real bugs above are the check that matters.
 
 ### Core dumps
 

@@ -231,6 +231,8 @@ KIND_TITLE = {
     "null-deref": "null pointer dereference",
     "memory-corruption": "memory corruption",
     "control-flow-hijack": "function pointer overwritten",
+    "out-of-bounds": "out-of-bounds access",
+    "stack-exhaustion": "stack exhaustion (runaway recursion)",
     "unknown": "crash",
 }
 

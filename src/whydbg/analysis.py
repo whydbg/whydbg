@@ -218,6 +218,113 @@ def source_line(f: "gdb.Frame") -> Optional[str]:
         return None
 
 
+def stale_in_callers(user: "gdb.Frame", frames: int = 4) -> List[dict]:
+    """Stale pointers used on the current line of the callers of the crashing
+    frame: a function handed freed memory down, and a callee crashed on it."""
+    out: List[dict] = []
+    f = user
+    for _ in range(frames):
+        try:
+            f = f.older()
+        except gdb.error:
+            break
+        if f is None or not is_user(f):
+            break
+        try:
+            for p in pointer_locals(f):
+                # only memory still free: a "reused" pointer in a caller is
+                # usually a fresh one into the new block
+                if p["used_at_crash"] and p["status"] == "dangling":
+                    out.append(dict(p, frame=frame_of(f).to_dict()))
+        except Exception:
+            continue
+    return out
+
+
+def int_values(user: "gdb.Frame", frames: int = 3) -> List[dict]:
+    """Integer locals and arguments of the crashing frame and its callers: the
+    index or offset that sent a pointer out of bounds is usually one of them."""
+    out: List[dict] = []
+    f = user
+    for _ in range(frames):
+        if f is None:
+            break
+        try:
+            block = f.block()
+        except RuntimeError:
+            block = None
+        seen = set()
+        while block is not None and not (block.is_global or block.is_static):
+            for sym in block:
+                if not (sym.is_variable or sym.is_argument) or sym.name in seen:
+                    continue
+                seen.add(sym.name)
+                try:
+                    v = sym.value(f)
+                    t = v.type.strip_typedefs()
+                    if t.code in (gdb.TYPE_CODE_INT, gdb.TYPE_CODE_ENUM) and t.sizeof >= 2:
+                        out.append({"name": sym.name, "value": int(v), "site": frame_of(f).to_dict()})
+                except Exception:
+                    continue
+            if block.function:
+                break
+            block = block.superblock
+        try:
+            f = f.older()
+        except gdb.error:
+            break
+    return out
+
+
+def _out_of_bounds(r: dict) -> Optional[Tuple[str, List[dict]]]:
+    """A pointer used on the crashing line that is far outside the heap block it
+    was computed from: name the block and the integer that moved it there."""
+    fa = r["signal"].get("fault_addr", r.get("fault_addr_guess"))
+    allocs = [a for a in gp.TRACKER.allocations if a.size > 0]
+
+    def owner(addr: int) -> Optional[Allocation]:
+        live = [a for a in allocs if a.contains(addr)]
+        return (live or [None])[-1]
+
+    for p in r["pointers"]:
+        if not p["used_at_crash"] or p.get("status") != "untracked" or p["value"] < 0x10000:
+            continue
+        ptr = p["value"]
+        if fa is not None and abs(fa - ptr) > 0x1000:
+            continue
+        # 1. an integer that explains it: ptr - value*k lands inside a block
+        found = None
+        for iv in r.get("int_values") or []:
+            v = iv["value"]
+            if abs(v) < 2:
+                continue
+            for k in (1, 2, 4, 8, 12, 16, 24, 32, 40, 48, 64):
+                a = owner(ptr - v * k)
+                if a is not None:
+                    found = (a, f"; the offset is `{iv['name']}` = {v} times {k} bytes "
+                                f"({_site(iv['site'])})")
+                    break
+            if found:
+                break
+        # 2. otherwise the nearest block, if it is far (near ones are overflows)
+        if found is None:
+            best = None
+            for a in allocs:
+                d = a.addr - ptr if ptr < a.addr else ptr - (a.addr + a.size) + 1
+                if 0 < d < (1 << 40) and (best is None or d < best[0]):
+                    best = (d, a)
+            if best is None or best[0] < 0x1000:
+                continue
+            found = (best[1], "")
+        a, cause = found
+        d = a.addr - ptr if ptr < a.addr else ptr - (a.addr + a.size) + 1
+        where = f"{d:#x} bytes {'before' if ptr < a.addr else 'past the end of'}"
+        site = _site(a.alloc.frames[0].to_dict()) if a.alloc.frames else "an unknown site"
+        text = f"`{p['name']}` = {ptr:#x} is {where} the {a.size}-byte block allocated at {site}{cause}"
+        return text, _alloc_steps([a])
+    return None
+
+
 def _pointer_values(f: "gdb.Frame", depth: int = 1,
                     globals_too: bool = True) -> List[Tuple[str, str, int]]:
     """(name, type, value) of pointer and reference locals and arguments, plus
@@ -286,9 +393,54 @@ def pointer_locals(f: "gdb.Frame") -> List[dict]:
     out = []
     for name, typ, addr in _pointer_values(f):
         parts = name.split(".")
+        info = classify(addr)
+        if info["status"] == "reused" and looks_valid(typ, addr):
+            # The address was freed and handed out again, but what is there now
+            # is a sound object of the pointer's type: most likely the pointer
+            # was taken from the new block, not kept from the old one.
+            info = dict(info, status="live", allocated_at=info["reused_by"], reused_ok=True)
         out.append({"name": name, "type": typ, "value": addr,
-                    "used_at_crash": all(p in used for p in parts), **classify(addr)})
+                    "used_at_crash": all(p in used for p in parts), **info})
     return out
+
+
+def looks_valid(typ: str, addr: int) -> bool:
+    """Does memory at addr hold a plausible object of type *typ? Every pointer
+    field is null or readable, every function pointer points to code; needs at
+    least two pointer fields to say yes."""
+    try:
+        v = gdb.parse_and_eval(f"*({typ}){addr:#x}")
+        t = v.type.strip_typedefs()
+    except (gdb.error, RuntimeError):
+        return False
+    if t.code not in (gdb.TYPE_CODE_STRUCT, gdb.TYPE_CODE_UNION):
+        return False
+    checked = 0
+    for field in t.fields():
+        if not field.name or field.bitpos is None:
+            continue
+        ft = field.type.strip_typedefs()
+        if ft.code != gdb.TYPE_CODE_PTR:
+            continue
+        try:
+            val = int(v[field.name]) & MASK64
+        except (gdb.error, gdb.MemoryError):
+            return False
+        checked += 1
+        if val == 0:
+            continue
+        if ft.target().strip_typedefs().code == gdb.TYPE_CODE_FUNC:
+            try:
+                if gdb.block_for_pc(val) is None and not gdb.solib_name(val):
+                    return False
+            except RuntimeError:
+                return False
+        else:
+            try:
+                gp._read(val, 1)
+            except Exception:
+                return False
+    return checked >= 2
 
 
 def stack_arrays(f: "gdb.Frame") -> List[dict]:
@@ -346,7 +498,16 @@ class _WriteWatch(gdb.Breakpoint):
             except Exception:
                 pass
         pc = frames[0].pc() if frames else None
-        insn = _writer_insn(pc) if pc is not None and (user is None or user.name() is None) else None
+        insn = _writer_insn(pc) if pc is not None else None
+        site = frame_of(user).to_dict() if user else None
+        if site and insn and frames and user == frames[0] and site.get("file"):
+            # the watchpoint reports the instruction after the store: take the
+            # line of the store itself (`*to++ = *from++;`, not the loop test)
+            sal = gdb.find_pc_line(insn[0])
+            if sal.symtab and sal.line:
+                site["line"] = sal.line
+        if user is not None and user.name() is not None:
+            insn = None  # only shown for stripped code
         self.sink.append({
             "insn": {"addr": insn[0], "asm": insn[1]} if insn else None,
             "via_pointers": via_ptrs,
@@ -356,7 +517,7 @@ class _WriteWatch(gdb.Breakpoint):
             "after_seq": len(gp.TRACKER.events),
             "pc": frames[0].pc() if frames else None,
             "via": frames[0].name() if frames else None,
-            "site": frame_of(user).to_dict() if user else None,
+            "site": site,
             "allocator": in_allocator(frames),
         })
         self.prev = new
@@ -876,9 +1037,81 @@ def size_field_issues(h: heapmod.Heap) -> List[heapmod.HeapIssue]:
     return out
 
 
+def _exhaustion_report(sig: dict, ex: dict) -> dict:
+    user = ex["user"]
+    site = frame_of(user).to_dict() if user else None
+    depth = f"{ex['depth']:,}{'+' if ex['depth_capped'] else ''}"
+    if ex["cycle"]:
+        loop = " → ".join(dict.fromkeys(ex["cycle"]))  # keep order, drop repeats
+        text = (f"stack exhaustion: unbounded recursion through {loop}, {depth} frames deep; "
+                f"the stack ran out at {_site(site)}")
+    else:
+        text = f"stack exhaustion: {depth} frames deep; the stack ran out at {_site(site)}"
+    return {
+        "signal": sig, "pc": int(gdb.parse_and_eval("$pc")) & MASK64,
+        "crash_site": site, "crash_line": source_line(user) if user else None,
+        "backtrace": [frame_of(f).to_dict() for f in stack(10)],
+        "abort_message": None, "crashed_in_allocator": False, "unfinished_free": None,
+        "bad_values": [], "pointers": [], "int_values": [], "caller_pointers": [],
+        "heap_issues": [], "anomalies": [], "suspect_locations": [], "stack_arrays": [],
+        "rerun": None, "retracked": False, "fault_addr_guess": None,
+        "target": gp.connection_type(), "indirect_call": None,
+        "recursion": {"depth": ex["depth"], "cycle": ex["cycle"]},
+        "verdict": {"kind": "stack-exhaustion", "text": text},
+        "chain": [{"order": 1e18, "kind": "crash", "signal": sig["name"], "site": site,
+                   "line": source_line(user) if user else None}],
+    }
+
+
+def _stack_exhaustion(sig: dict) -> Optional[dict]:
+    """Runaway recursion: the fault is at the stack pointer (the guard page
+    below the stack), or the stack is absurdly deep. No re-run needed, and a
+    re-run with heap tracking would crawl through every frame."""
+    if sig.get("signo") not in (7, 11):
+        return None
+    try:
+        sp = int(gdb.parse_and_eval("$sp")) & MASK64
+    except gdb.error:
+        return None
+    fa = sig.get("fault_addr")
+    near_sp = fa is not None and sp - (1 << 16) <= fa <= sp + (1 << 12)
+    names: List[str] = []
+    depth = 0
+    f = gdb.newest_frame()
+    first_user_frame = None
+    while f is not None and depth < 200000:
+        if depth < 600:
+            names.append(f.name() or f"{f.pc():#x}")
+            if first_user_frame is None and is_user(f):
+                first_user_frame = f
+        depth += 1
+        if not near_sp and depth == 30:
+            break  # shallow and not at the stack pointer: not this
+        try:
+            f = f.older()
+        except gdb.error:
+            break
+    if not near_sp and depth < 30:
+        return None
+    if not near_sp and depth < 20000:
+        return None
+    # the repeating cycle: smallest period p with names[i] == names[i + p]
+    cycle: List[str] = []
+    body = names[5:405]
+    for p_ in range(1, 41):
+        if len(body) > 2 * p_ and all(body[i] == body[i + p_] for i in range(len(body) - p_)):
+            cycle = body[:p_]
+            break
+    return {"depth": depth, "depth_capped": depth >= 200000, "cycle": cycle,
+            "user": first_user_frame}
+
+
 def explain_crash(rerun: bool = True) -> dict:
     if not signal_info():
         raise gdb.GdbError("whydbg: the program is not stopped by a signal")
+    ex = _stack_exhaustion(signal_info())
+    if ex is not None:
+        return _exhaustion_report(signal_info(), ex)
     retracked = ensure_tracked() if rerun else False
     sig = signal_info()
     if not sig:
@@ -900,6 +1133,8 @@ def explain_crash(rerun: bool = True) -> dict:
         "unfinished_free": undone.to_dict() if undone else None,
         "bad_values": [],
         "pointers": pointer_locals(user) if user else [],
+        "int_values": int_values(user) if user else [],
+        "caller_pointers": stale_in_callers(user) if user else [],
         "heap_issues": [],
         "anomalies": list(gp.TRACKER.anomalies),
         "suspect_locations": [],
@@ -1051,6 +1286,21 @@ def _verdict(r: dict, h: Optional[heapmod.Heap] = None) -> Tuple[dict, List[dict
     def overflow_from(w: dict) -> Optional[Tuple[dict, Allocation]]:
         """A pointer in the writing frame points into a block that ends before the write."""
         best = None
+        # The write cursor (`*to++ = ...`): a pointer at the written address,
+        # already past the end of the block it walked out of. That block is the
+        # one ending closest below the write.
+        for vp in w.get("via_pointers") or []:
+            if not (w["addr"] - 16 <= vp["value"] <= w["addr"] + 16):
+                continue
+            below = [a for a in gp.TRACKER.allocations if a.size > 0
+                     and w["addr"] - 0x100 < a.addr + a.size <= w["addr"] + 8
+                     and not a.contains(w["addr"])]
+            if below:
+                b = max(below, key=lambda a: (a.addr + a.size, a.alloc.seq))
+                if not best or b.addr + b.size > best[1].addr + best[1].size:
+                    best = (vp, b)
+        if best:
+            return best
         for vp in w.get("via_pointers") or []:
             for b in gp.TRACKER.history(vp["value"]):
                 end = b.addr + b.size
@@ -1094,8 +1344,10 @@ def _verdict(r: dict, h: Optional[heapmod.Heap] = None) -> Tuple[dict, List[dict
         if v:
             return v
 
-    # E. a stale pointer used at the crash line
+    # E. a stale pointer used at the crash line (or handed down by a caller)
     stale = [p for p in r["pointers"] if p["used_at_crash"] and p["status"] in ("dangling", "reused")]
+    if not stale and r["signal"]["signo"] in (7, 11) and not _out_of_bounds(r):
+        stale = r.get("caller_pointers") or []
     if stale and not r.get("crashed_in_allocator"):
         p = stale[0]
         allocs = gp.TRACKER.history(p["value"])
@@ -1106,7 +1358,9 @@ def _verdict(r: dict, h: Optional[heapmod.Heap] = None) -> Tuple[dict, List[dict
             allocs = allocs[allocs.index(freed[-1]):]
         steps = _alloc_steps(allocs) + [x for x in write_steps if any(a.contains(x["addr"]) for a in allocs)]
         first = allocs[0]
-        parts = [f"use-after-free: `{p['name']}` points to memory allocated at {_fsite(first.alloc.frames)}"]
+        held = f" in {_site(p['frame'])}" if p.get("frame") else ""
+        parts = [f"use-after-free: `{p['name']}`{held} points to memory allocated at "
+                 f"{_fsite(first.alloc.frames)}"]
         if first.free:
             verb = "moved away by realloc" if first.free.kind == "realloc" else "freed"
             parts.append(f"{verb} at {_fsite(first.free.frames)}")
@@ -1116,7 +1370,10 @@ def _verdict(r: dict, h: Optional[heapmod.Heap] = None) -> Tuple[dict, List[dict
         w = next((x for x in reversed(steps) if x["kind"] == "write"), None)
         if w:
             parts.append(f"overwritten with 0x{w['new']:x}{_ascii(w['new'])} at {_site(w['site'])}")
-        parts.append(f"and used at {_site(r['crash_site'])}")
+        if p.get("frame"):
+            parts.append(f"and the program crashed on it in {_site(r['crash_site'])}")
+        else:
+            parts.append(f"and used at {_site(r['crash_site'])}")
         return done("use-after-free", ", ".join(parts), steps, pointer=p["name"])
 
     # F. a write through a stale pointer corrupted a live object
@@ -1198,6 +1455,12 @@ def _verdict(r: dict, h: Optional[heapmod.Heap] = None) -> Tuple[dict, List[dict
         nulls = [p["name"] for p in r["pointers"] if p["used_at_crash"] and p["value"] == 0]
         who = f" (`{nulls[0]}` is NULL)" if nulls else ""
         return done("null-deref", f"null pointer dereference at {_site(r['crash_site'])}{who}", [])
+
+    # J. a pointer far outside the block it came from (bad index or offset)
+    if r["signal"]["signo"] in (7, 11):
+        oob = _out_of_bounds(r)
+        if oob:
+            return done("out-of-bounds", oob[0], oob[1])
 
     text = f"{r['signal']['name']} at {_site(r['crash_site'])}"
     if r["abort_message"]:
