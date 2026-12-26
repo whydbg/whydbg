@@ -41,6 +41,28 @@ CASES = [
         "kind": "heap-overflow",
         "facts": ["sudoers.c:974", "sudoers.c:960"],  # the copy loop, the user_args malloc
     },
+    {
+        "name": "CVE-2016-4074 (jq deep nesting)",
+        "url": "https://github.com/jqlang/jq/releases/download/jq-1.5/jq-1.5.tar.gz",
+        "dir": "jq-1.5",
+        "build": f"CFLAGS='{CFLAGS}' ./configure -q --disable-maintainer-mode --disable-docs"
+                 " >/dev/null 2>&1 && make -s -j$(nproc) jq >/dev/null 2>&1",
+        "prepare": "python3 -c \"n = 200000; print('[' * n + ']' * n)\" > deep.json",
+        "argv": ["./jq", ".", "deep.json"],
+        "kind": "stack-exhaustion",
+        "facts": ["jv_dump_term", "jv_print.c:215"],  # the printer recursing per level
+    },
+    {
+        "name": "CVE-2014-6277 (bash, Shellshock follow-up)",
+        "url": "https://ftp.gnu.org/gnu/bash/bash-4.3.tar.gz",
+        "dir": "bash-4.3",
+        "build": f"CFLAGS='{CFLAGS}' ./configure -q --without-bash-malloc >/dev/null 2>&1"
+                 " && make -s -j$(nproc) >/dev/null 2>&1",
+        "argv": ["./bash", "-c", ":"],
+        "env": {"X": "() { x() { _; }; x() { _; } <<a; }"},  # Michal Zalewski's PoC
+        "kind": "uninitialized",
+        "facts": ["here_doc_eof", "make_cmd.c:690"],  # make_redirection never sets it
+    },
     *[
         {
             "name": f"Lua {bug.rsplit('-', 1)[0]} bug {bug.rsplit('-', 1)[1]} ({title})",
@@ -98,13 +120,13 @@ def fetch(case: dict) -> str:
     return src
 
 
-def explain(src: str, argv: list) -> dict:
+def explain(src: str, argv: list, env: dict = None) -> dict:
     args = " ".join(shlex.quote(a) for a in argv[1:])
     out = subprocess.run(
         ["gdb", "-q", "-nx", "-batch", "-x", os.path.join(ROOT, "src/whydbg/gdbinit.py"),
          "-ex", f"set args {args}", "-ex", "run", "-ex", "why explain --json", argv[0]],
         cwd=src, capture_output=True, text=True, timeout=600,
-        env=dict(os.environ, PYTHONPATH=os.path.join(ROOT, "src"))).stdout
+        env=dict(os.environ, PYTHONPATH=os.path.join(ROOT, "src"), **(env or {}))).stdout
     start = out.find('{"signal"')  # the report, not program output that has braces
     return json.JSONDecoder().raw_decode(out[start:])[0]
 
@@ -118,7 +140,7 @@ def main() -> int:
         t = time.time()
         try:
             src = fetch(case)
-            r = explain(src, case["argv"])
+            r = explain(src, case["argv"], case.get("env"))
             text = json.dumps(r)
             kind = r["verdict"]["kind"]
             good = kind == case["kind"] and all(f in text for f in case["facts"])

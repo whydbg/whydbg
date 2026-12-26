@@ -233,6 +233,7 @@ KIND_TITLE = {
     "control-flow-hijack": "function pointer overwritten",
     "out-of-bounds": "out-of-bounds access",
     "type-confusion": "type confusion (code used as data)",
+    "uninitialized": "uninitialized memory",
     "stack-exhaustion": "stack exhaustion (runaway recursion)",
     "unknown": "crash",
 }

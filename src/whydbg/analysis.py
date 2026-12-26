@@ -132,7 +132,13 @@ def bad_values(sig: dict) -> List[Tuple[int, str]]:
     fa = sig.get("fault_addr")
     if fa and fa >= 0x1000 and not readable(fa):
         out.append((fa, "fault address"))
-    if readable(pc) and sig.get("signo") in (7, 11):
+    try:
+        in_lib = not is_user(gdb.newest_frame())
+    except gdb.error:
+        in_lib = False
+    # Inside strlen/memcpy the registers hold the bytes being processed, not
+    # pointers: with a known fault address, they only mislead.
+    if readable(pc) and sig.get("signo") in (7, 11) and not (in_lib and fa is not None):
         try:
             insn = gdb.execute("x/i $pc", to_string=True).split(":", 1)[-1]
         except gdb.error:
@@ -807,6 +813,30 @@ def null_operand(f: "gdb.Frame", fa: Optional[int]) -> Optional[dict]:
                         found = cand
             if found and found["value"] == 0:
                 break
+        if found is None:
+            # not dereferenced on the line: handed to a callee that did
+            # (`savestring (redirect->here_doc_eof)` crashing in strlen)
+            code = line.split("//")[0]
+            for m in _EXPR.finditer(code):
+                expr = m.group(0).strip()
+                if re.match(r"\s*=(?!=)", code[m.end():]):
+                    continue  # being assigned, not used
+                try:
+                    v = gdb.parse_and_eval(expr)
+                    if v.type.strip_typedefs().code != gdb.TYPE_CODE_PTR:
+                        continue
+                    val = int(v) & MASK64
+                except (gdb.error, RuntimeError):
+                    continue
+                if val <= fa < val + 0x1000:
+                    found = {"expr": expr, "value": val, "index": None, "passed": True}
+                    if val == 0:
+                        break
+        if found is not None and re.search(r"->|\.|\[", found["expr"]):
+            try:
+                found["addr"] = int(gdb.parse_and_eval(f"&({found['expr']})")) & MASK64
+            except (gdb.error, RuntimeError):
+                pass
     finally:
         if old is not None:
             try:
@@ -814,6 +844,26 @@ def null_operand(f: "gdb.Frame", fa: Optional[int]) -> Optional[dict]:
             except gdb.error:
                 pass
     return found
+
+
+def uninitialized_field(no: dict) -> Optional[dict]:
+    """Was the NULL (or bad) field ever written after malloc returned its
+    block? Re-run from that malloc with a watchpoint on the field. No write
+    means the program read memory it never initialized."""
+    addr = no["addr"]
+    block = gp.TRACKER.current(addr)
+    if block is None or block.alloc.kind != "malloc":  # calloc zeroes; realloc copies
+        return None
+    site = block.alloc.frames[0].to_dict() if block.alloc.frames else None
+    seq, offset, size = block.alloc.seq, addr - block.addr, block.size
+    res = rerun_and_watch([addr], seq)
+    if not res.get("ok"):
+        return None
+    mine = [w for w in res["writes"] if not w["allocator"] and w["addr"] == addr & ~7]
+    again = (res.get("stopped") or {}).get("signo")
+    return {"expr": no["expr"], "addr": addr, "offset": offset, "size": size,
+            "alloc_site": site, "alloc_seq": seq, "written": bool(mine),
+            "same_crash": again is not None}
 
 
 def _text_ranges() -> List[Tuple[int, int]]:
@@ -1241,8 +1291,9 @@ def _exhaustion_report(sig: dict, ex: dict) -> dict:
     depth = f"{ex['depth']:,}{'+' if ex['depth_capped'] else ''}"
     if ex["cycle"]:
         loop = " → ".join(dict.fromkeys(ex["cycle"]))  # keep order, drop repeats
-        text = (f"stack exhaustion: unbounded recursion through {loop}, {depth} frames deep; "
-                f"the stack ran out at {_site(site)}")
+        text = (f"stack exhaustion: unbounded recursion through {loop}, {depth} frames deep"
+                + (f" (recursive call at {_site(ex['call_site'])})" if ex.get("call_site") else "")
+                + f"; the stack ran out at {_site(site)}")
     else:
         text = f"stack exhaustion: {depth} frames deep; the stack ran out at {_site(site)}"
     return {
@@ -1294,14 +1345,34 @@ def _stack_exhaustion(sig: dict) -> Optional[dict]:
     if not near_sp and depth < 20000:
         return None
     # the repeating cycle: smallest period p with names[i] == names[i + p]
+    # (starting past the frames where the stack ran out: library calls, printing)
     cycle: List[str] = []
-    body = names[5:405]
-    for p_ in range(1, 41):
-        if len(body) > 2 * p_ and all(body[i] == body[i + p_] for i in range(len(body) - p_)):
-            cycle = body[:p_]
+    for start in range(0, 120, 5):
+        body = names[start:start + 400]
+        for p_ in range(1, 41):
+            if len(body) > 3 * p_ and all(body[i] == body[i + p_] for i in range(len(body) - p_)):
+                cycle = body[:p_]
+                break
+        if cycle or len(body) < 400:
             break
+    # the call that recurses: the second frame of the cycle (its line calls the first)
+    call_site = None
+    if cycle:
+        f, seen = gdb.newest_frame(), 0
+        for _ in range(600):
+            if f is None:
+                break
+            if f.name() in cycle:
+                seen += 1
+                if seen == 2:
+                    call_site = frame_of(f).to_dict() if is_user(f) else None
+                    break
+            try:
+                f = f.older()
+            except gdb.error:
+                break
     return {"depth": depth, "depth_capped": depth >= 200000, "cycle": cycle,
-            "user": first_user_frame}
+            "user": first_user_frame, "call_site": call_site}
 
 
 def explain_crash(rerun: bool = True) -> dict:
@@ -1398,6 +1469,9 @@ def explain_crash(rerun: bool = True) -> dict:
         else:
             report["rerun"] = {"ok": False, "error": "cannot re-run this target (core dump?): "
                                                     "showing what the memory says now"}
+    no = report.get("null_operand")
+    if rerun and report["rerun"] is None and can and no and no.get("addr"):
+        report["uninit"] = uninitialized_field(no)
     if report["rerun"] is not None and crashed_in_alloc:
         gp.TRACKER.undo_last_free()  # the re-run crashed inside the same free()
     report["verdict"], report["chain"] = _verdict(report, h)
@@ -1671,6 +1745,19 @@ def _verdict(r: dict, h: Optional[heapmod.Heap] = None) -> Tuple[dict, List[dict
         if not hold or _site(hold["frame"]) != _site(r["crash_site"]):
             text += f"; crashed at {_site(r['crash_site'])}"
         return done("type-confusion", text, [], pointer=(hold or {}).get("name"))
+
+    # L. a field nobody set since malloc (the crash reads uninitialized memory)
+    un = r.get("uninit")
+    if un and not un["written"] and un["same_crash"]:
+        no = r.get("null_operand") or {}
+        held = "0 (NULL)" if no.get("value") == 0 else f"0x{no.get('value', 0):x}"
+        text = (f"uninitialized memory: `{un['expr']}` was never set after its block was "
+                f"allocated at {_site(un['alloc_site'])} ({un['size']} bytes, malloc leaves "
+                f"it as it finds it); it held {held} when {_site(r['crash_site'])} used it")
+        return done("uninitialized", text, [{
+            "order": un["alloc_seq"], "kind": "malloc", "seq": un["alloc_seq"],
+            "addr": un["addr"] - un["offset"], "size": un["size"], "site": un["alloc_site"]}],
+            pointer=un["expr"])
 
     # I. null pointer
     fa = r["signal"].get("fault_addr", r.get("fault_addr_guess"))

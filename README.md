@@ -110,7 +110,8 @@ your own GDB, `run` then `why explain` does the same.
 4. **Verdict.** use-after-free, heap-overflow, double-free, invalid-free,
    stack-buffer-overflow, out-of-bounds (with the index that sent the pointer there),
    function pointer overwritten (control-flow hijack, also in stripped binaries),
-   stack exhaustion (with the recursion cycle), type confusion (a function's address
+   uninitialized memory (a field nobody set after malloc, proven by a watched
+   re-run), stack exhaustion (with the recursion cycle), type confusion (a function's address
    read as data), null-deref (naming the NULL expression, e.g. `a->db->conn`), or
    unknown, with the cause chain in time order.
 
@@ -125,6 +126,8 @@ info, runs the public proofs of concept and checks what whydbg says:
 | Bug | whydbg says |
 |---|---|
 | **CVE-2021-3156** sudo "Baron Samedit" | heap overflow: `set_cmnd (sudoers.c:974)` wrote past the end of the 203-byte block from `set_cmnd (sudoers.c:960)` (through `to`) |
+| **CVE-2014-6277** bash, Shellshock follow-up | uninitialized memory: `redirect->here_doc_eof` was never set after its block was allocated at `make_redirection (make_cmd.c:690)`; it held NULL when `copy_redirect (copy_cmd.c:129)` used it |
+| **CVE-2016-4074** jq, deep nesting | stack exhaustion: unbounded recursion through `jv_dump_term`, 32,773 frames deep (recursive call at `jv_print.c:215`) |
 | Lua 5.4.0 #11, getlocal negation overflow | out of bounds: `pos` is 32 GiB before the Lua stack; the offset is `n` = -2147483648 times 16 bytes |
 | Lua 5.3.2 #1, metatable reads its own freed field | use after free: block from `setnodevector`, freed by `luaH_resize` |
 | Lua 5.4.4 #9, deep nesting of coroutine.close | stack exhaustion: recursion through `luaB_close` … `callclosemethod`, 31,912 frames |
@@ -162,7 +165,7 @@ them on x86-64 and aarch64 Linux.
 
 | Target | Correct verdicts |
 |---|---|
-| aarch64 Linux (native GDB) | 27/27 |
+| aarch64 Linux (native GDB) | 28/28 |
 
 These are programs written for the test; the real bugs above are the check that matters.
 
@@ -214,7 +217,6 @@ so whydbg can read `main_arena`. Without them only tcache bins are labelled.
 
 - rr backend for the "why" engine (reverse-continue instead of re-execution).
 - Benchmark: 20-30 bug programs, plain GDB MCP vs whydbg MCP (success rate, tool calls, tokens).
-- More verdicts: uninitialized reads.
 - ASan builds and optimized (-O2) code.
 
 ## Development
