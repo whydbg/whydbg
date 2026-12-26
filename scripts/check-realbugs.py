@@ -23,7 +23,9 @@ import urllib.request
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 B = os.path.join(ROOT, "build", "realbugs")
-CFLAGS = "-g -O0 -fno-omit-frame-pointer"
+CFLAGS = os.environ.get("WHYDBG_REALBUGS_CFLAGS", "-g -O0 -fno-omit-frame-pointer")
+if os.environ.get("WHYDBG_REALBUGS_CFLAGS"):  # separate tree per flag set
+    B += "-" + "".join(c for c in CFLAGS if c.isalnum())
 
 CASES = [
     {
@@ -44,7 +46,7 @@ CASES = [
             "name": f"Lua {bug.rsplit('-', 1)[0]} bug {bug.rsplit('-', 1)[1]} ({title})",
             "url": f"https://www.lua.org/ftp/lua-{bug.rsplit('-', 1)[0]}.tar.gz",
             "dir": f"lua-{bug.rsplit('-', 1)[0]}",
-            "build": f"make -s -C src linux MYCFLAGS='{CFLAGS}' MYLIBS=-ldl >/dev/null 2>&1",
+            "build": f"make -s -C src posix MYCFLAGS='{CFLAGS}' >/dev/null 2>&1",  # no readline needed
             "poc": os.path.join(ROOT, "examples/realbugs/lua", bug + ".lua"),
             "argv": ["src/lua", os.path.join(ROOT, "examples/realbugs/lua", bug + ".lua")],
             "kind": kind, "facts": facts, **({"miss": miss} if miss else {}),

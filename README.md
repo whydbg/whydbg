@@ -132,7 +132,7 @@ info, runs the public proofs of concept and checks what whydbg says:
 Of the 16 Lua bugs on [lua.org/bugs](https://www.lua.org/bugs.html) whose example
 crashes a 64-bit build, whydbg names the right kind of bug for 11, reports only the
 null dereference a bug ends in for 3, and has no verdict for 2. Every case, including
-the misses, is in the script.
+the misses, is in the script. The results are the same with the programs built at `-O2`.
 
 ```
 $ whydbg ./sudoedit -s '\' AAAA…

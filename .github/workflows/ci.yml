@@ -57,3 +57,20 @@ jobs:
         with:
           name: reports-${{ matrix.runner }}
           path: build/*.html
+
+  realbugs:
+    # Vulnerable sudo and Lua releases, their public proofs of concept, at -O0 and -O2.
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+        cflags: ["-g -O0 -fno-omit-frame-pointer", "-g -O2"]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gdb gcc make libc6-dbg
+      - name: Real bugs get the right verdict
+        # root: sudo checks its own files' ownership
+        run: sudo WHYDBG_REALBUGS_CFLAGS="${{ matrix.cflags }}" python3 scripts/check-realbugs.py
