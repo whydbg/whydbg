@@ -53,6 +53,16 @@ CASES = [
         "facts": ["jv_dump_term", "jv_print.c:215"],  # the printer recursing per level
     },
     {
+        "name": "CVE-2020-24343 (MuJS, GC frees a running function)",
+        "url": "https://codeload.github.com/ccxvii/mujs/tar.gz/9f3e141d805cddec7cce1fae38373a82c61e3300",
+        "tarball": "mujs-9f3e141d805cddec7cce1fae38373a82c61e3300.tar.gz",
+        "dir": "mujs-9f3e141d805cddec7cce1fae38373a82c61e3300",
+        "build": f"make -s build=debug HAVE_READLINE=no XCFLAGS='{CFLAGS}' build/debug/mujs >/dev/null 2>&1",
+        "argv": ["build/debug/mujs", os.path.join(ROOT, "examples/realbugs/mujs/CVE-2020-24343.js")],
+        "kind": "use-after-free",
+        "facts": ["jsG_freefunction"],  # freed by the garbage collector
+    },
+    {
         "name": "CVE-2014-6277 (bash, Shellshock follow-up)",
         "url": "https://ftp.gnu.org/gnu/bash/bash-4.3.tar.gz",
         "dir": "bash-4.3",
@@ -107,7 +117,7 @@ def fetch(case: dict) -> str:
     src = os.path.join(B, case["dir"])
     if not os.path.isdir(src):
         os.makedirs(B, exist_ok=True)
-        tgz = os.path.join(B, os.path.basename(case["url"]))
+        tgz = os.path.join(B, case.get("tarball") or os.path.basename(case["url"]))
         if not os.path.exists(tgz):
             urllib.request.urlretrieve(case["url"], tgz)
         with tarfile.open(tgz) as tf:

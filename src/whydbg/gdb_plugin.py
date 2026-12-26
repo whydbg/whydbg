@@ -92,7 +92,7 @@ def _read(addr: int, size: int) -> bytes:
     return gdb.selected_inferior().read_memory(addr, size).tobytes()
 
 
-SYSTEM_LIBS = ("libc.", "libc-", "ld-", "libstdc++", "libgcc", "libpthread")
+SYSTEM_LIBS = ("libc.", "libc-", "ld-", "libstdc++", "libgcc", "libpthread", "whydbg_shim")
 
 
 def is_system_frame(f: "gdb.Frame") -> bool:
@@ -105,7 +105,10 @@ def is_system_frame(f: "gdb.Frame") -> bool:
 
 
 _WRAPPER_RE = re.compile(r"(?:^|_)(?:x|g_|[a-z]{0,6}_)?(?:m|c|re)?alloc_?$|^[a-z]+M_\w*(?:malloc|realloc)_?$|"
-                         r"^(?:x|safe_?|checked_?)(?:malloc|calloc|realloc|strdup)$", re.I)
+                         r"^(?:x|safe_?|checked_?)(?:malloc|calloc|realloc|strdup)$|"
+                         # js_defaultalloc, js_malloc, js_free, g_free: the
+                         # program's allocator layers, whatever their prefix
+                         r"^[a-z]{1,3}_(?:[a-z]{0,10})?(?:alloc|free)_?$", re.I)
 
 
 def _is_wrapper(frame) -> bool:
@@ -253,8 +256,8 @@ class _ReturnBP(gdb.FinishBreakpoint):
         if self.kind == "realloc":
             if self.old and ret:
                 TRACKER.on_free(self.old, self.frames, kind="realloc")
-            elif self.old and not self.size:
-                TRACKER.on_free(self.old, self.frames, kind="realloc")
+            elif self.old and not self.size:  # realloc(p, 0) frees p
+                TRACKER.on_free(self.old, self.frames)
                 return False
         ev = TRACKER.on_alloc(self.kind, ret, self.size, self.frames)
         _probe(ev.seq)
@@ -330,6 +333,18 @@ def _create_breakpoints() -> None:
 
 
 def track_on() -> None:
+    """Fast tracking through the LD_PRELOAD shim when it can be used (applies
+    from the next run), else breakpoints on the allocator."""
+    from whydbg import fasttrack
+    if _BREAKPOINTS or fasttrack.ENABLED:
+        return
+    if fasttrack.enable():
+        return
+    track_slow()
+
+
+def track_slow() -> None:
+    """Breakpoint tracking: works on any target with malloc symbols, slowly."""
     if _BREAKPOINTS:
         return
     gdb.events.exited.connect(_reset_inflight)
@@ -340,7 +355,14 @@ def track_on() -> None:
                 to_string=True)
 
 
+def tracking() -> bool:
+    from whydbg import fasttrack
+    return fasttrack.ENABLED or bool(_BREAKPOINTS)
+
+
 def track_off() -> None:
+    from whydbg import fasttrack
+    fasttrack.disable()
     while _BREAKPOINTS:
         _BREAKPOINTS.pop().delete()
 
@@ -426,12 +448,18 @@ def can_restart() -> bool:
 def launch() -> None:
     """Re-run the program from the beginning until it stops; its output is
     hidden (the user saw it on the first run)."""
+    from whydbg import fasttrack
     tty = gdb.parameter("inferior-tty") or ""
     gdb.execute("set inferior-tty /dev/null", to_string=True)
+    if fasttrack.ENABLED:
+        fasttrack.launch_env(STOP_AT_SEQ, bool(PROBES))
     try:
         gdb.execute("run", to_string=True)
     finally:
         gdb.execute(f"set inferior-tty {tty}" if tty else "set inferior-tty", to_string=True)
+        if fasttrack.ENABLED:
+            fasttrack.clear_launch_env()
+            fasttrack.sync()
 
 
 STOP_ID = 0  # bumps on every stop; a cached report is valid while it is unchanged
@@ -442,6 +470,11 @@ def _on_stop(event) -> None:
     global LAST_SIGNAL, STOP_ID
     STOP_ID += 1
     LAST_SIGNAL = event.stop_signal if isinstance(event, gdb.SignalEvent) else None
+    try:
+        from whydbg import fasttrack
+        fasttrack.sync()
+    except Exception:
+        pass
     if _QUIET or not HINTS or LAST_SIGNAL not in CRASH_SIGNALS:
         return
     _print_hint()
@@ -629,7 +662,9 @@ class WhyTrack(gdb.Command):
         arg = arg.strip() or "on"
         if arg == "on":
             track_on()
-            print("whydbg: tracking malloc/calloc/realloc/free")
+            from whydbg import fasttrack
+            how = " (fast, from the next run)" if fasttrack.ENABLED else ""
+            print(f"whydbg: tracking malloc/calloc/realloc/free{how}")
         elif arg == "off":
             track_off()
             print("whydbg: tracking off")

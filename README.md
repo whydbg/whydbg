@@ -98,7 +98,12 @@ your own GDB, `run` then `why explain` does the same.
 
 1. **Memory model.** Every `malloc`/`calloc`/`realloc`/`free` is recorded with its call
    site, and the glibc heap is parsed (chunks, tcache, fastbins, unsorted/small/large bins).
-   Each block's chunk header is checked against what malloc gave it.
+   Each block's chunk header is checked against what malloc gave it. A small `LD_PRELOAD`
+   shim (built once with your C compiler) logs the calls in the program's own memory and
+   GDB reads the log when the program stops, so tracking runs at almost native speed:
+   the MuJS case below makes 56,000 heap calls and is explained in 0.8 s, where stopping
+   GDB at every call took over 15 minutes. Static or setuid programs fall back to
+   breakpoints (`WHYDBG_SLOW_TRACKING=1` forces them).
 2. **Crash triage.** whydbg takes the bad value from the crash (program counter, fault
    address, registers of the faulting instruction, invalid pointers on the crashing line)
    and searches the heap for where it is stored. It also looks at pointers in the crashing
@@ -126,6 +131,7 @@ info, runs the public proofs of concept and checks what whydbg says:
 | Bug | whydbg says |
 |---|---|
 | **CVE-2021-3156** sudo "Baron Samedit" | heap overflow: `set_cmnd (sudoers.c:974)` wrote past the end of the 203-byte block from `set_cmnd (sudoers.c:960)` (through `to`) |
+| **CVE-2020-24343** MuJS, garbage collector frees a running function | use after free: the block allocated at `addfunction (jscompile.c:107)`, read after `jsG_freefunction (jsgc.c:15)` freed it; free() had overwritten it with allocator metadata |
 | **CVE-2014-6277** bash, Shellshock follow-up | uninitialized memory: `redirect->here_doc_eof` was never set after its block was allocated at `make_redirection (make_cmd.c:690)`; it held NULL when `copy_redirect (copy_cmd.c:129)` used it |
 | **CVE-2016-4074** jq, deep nesting | stack exhaustion: unbounded recursion through `jv_dump_term`, 32,773 frames deep (recursive call at `jv_print.c:215`) |
 | Lua 5.4.0 #11, getlocal negation overflow | out of bounds: `pos` is 32 GiB before the Lua stack; the offset is `n` = -2147483648 times 16 bytes |

@@ -544,6 +544,8 @@ class _WriteWatch(gdb.Breakpoint):
     def stop(self):
         if not self.record:
             return False
+        from whydbg import fasttrack
+        fasttrack.sync()  # after_seq below counts the heap events so far
         new = self._value()
         frames = stack(12)
         user = first_user(frames)
@@ -1020,7 +1022,7 @@ def _launch_to_entry() -> None:
 def rerun_and_watch(addrs: List[int], start_seq: int, start_func: Optional[str] = None) -> dict:
     """Re-run from the start, stop after heap event #start_seq (or on entry to
     start_func, for stack memory), then watch addrs until the end."""
-    if not gp._BREAKPOINTS:
+    if not gp.tracking():
         raise gdb.GdbError("whydbg: tracking is off; use `why track on` before `run`")
     if start_seq <= 0 and not start_func:
         start_func = "@entry"  # not heap memory: watch it from the first instruction
@@ -1176,6 +1178,9 @@ def _rerun_stepped(addrs: List[int], start_seq: int, reason: str = "") -> dict:
                 return {"ok": False, "error": f"re-run diverged before event #{s0}"}
             watches = [_WriteWatch(a, writes) for a in addrs]
             gp.STOP_AT_SEQ = s1
+            from whydbg import fasttrack
+            if fasttrack.ENABLED:
+                fasttrack.arm(s1)
             try:
                 with gp.quiet():
                     gdb.execute("continue", to_string=True)
@@ -1253,6 +1258,7 @@ def ensure_tracked() -> bool:
     deterministic program."""
     if gp.TRACKER.events or not gp.can_restart() or not gp.is_live():
         return False
+    from whydbg import fasttrack
     gp.track_on()
     if gp._BREAKPOINTS and all(getattr(b, "pending", False) for b in gp._BREAKPOINTS):
         return False  # no malloc/free symbols (static, stripped): nothing to track
@@ -1261,6 +1267,15 @@ def ensure_tracked() -> bool:
     gp._reset_inflight()
     with gp.quiet():
         gp.launch()
+    if fasttrack.ENABLED and not fasttrack.active():
+        # LD_PRELOAD did not take (setuid program, custom loader): breakpoints
+        fasttrack.disable()
+        gp.track_slow()
+        gp.note("the preload shim did not load: re-running with breakpoint tracking")
+        gp.TRACKER.clear()
+        gp._reset_inflight()
+        with gp.quiet():
+            gp.launch()
     return True
 
 

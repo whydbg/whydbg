@@ -35,6 +35,8 @@ jobs:
           .venv/bin/whydbg --version
       - name: Bug examples get the right verdict
         run: .venv/bin/python scripts/check-examples.py
+      - name: Same verdicts with breakpoint tracking (no preload shim)
+        run: WHYDBG_SLOW_TRACKING=1 .venv/bin/python scripts/check-examples.py
       - name: Crash triage groups by root cause
         run: .venv/bin/python scripts/check-triage.py
       - name: whydbg CLI end to end
