@@ -55,6 +55,14 @@ def _probe(seq: int) -> None:
 MAX_FRAMES = 8
 ALLOC_FUNCS = {"malloc", "calloc", "realloc", "free", "__libc_malloc", "__libc_calloc",
                "__libc_realloc", "__libc_free", "reallocarray", "__libc_reallocarray"}
+# Wrappers whose inner allocator call is the user's allocation (not nested).
+_WRAPPERS = {"reallocarray", "__libc_reallocarray"}
+
+
+def _fname(frame) -> str:
+    """Function name without glibc's internal-alias prefix (__GI___libc_realloc)."""
+    name = (frame.name() if frame is not None else None) or ""
+    return name[5:] if name.startswith("__GI_") else name
 
 
 # ---------------------------------------------------------------- arch helpers
@@ -106,7 +114,7 @@ def _caller_frames(start: "gdb.Frame") -> List[Frame]:
         raw.append(f)
         f = f.older()
     k = 0
-    while k < len(raw) - 1 and (raw[k].name() in ALLOC_FUNCS or is_system_frame(raw[k])):
+    while k < len(raw) - 1 and (_fname(raw[k]) in ALLOC_FUNCS or is_system_frame(raw[k])):
         k += 1
     out: List[Frame] = []
     for f in raw[k:k + MAX_FRAMES]:
@@ -141,18 +149,64 @@ def _nested() -> bool:
     The caller-frame check misses tail calls (glibc's realloc(NULL, n) jumps
     straight into malloc), so also skip while this thread has an allocator
     call in flight."""
-    if _INFLIGHT.get(_thread_key()):
+    if _inflight_here(gdb.newest_frame()):
         return True
     f = gdb.newest_frame().older()
     if f is None:
         return False
-    name = f.name() or ""
+    name = _fname(f)
     # glibc frees thread caches on thread exit (tcache_thread_shutdown): internal
-    return name in ALLOC_FUNCS or name.startswith(("tcache_", "_int_", "arena_", "malloc_"))
+    return (name in ALLOC_FUNCS and name not in _WRAPPERS) or \
+        name.startswith(("tcache_", "_int_", "arena_", "malloc_"))
 
 
-# thread -> number of tracked allocator calls that have not returned yet
+# thread -> tracked allocator calls that have not returned yet:
+# [(_ReturnBP, (entry sp, return address))]
 _INFLIGHT: dict = {}
+
+
+def _sp(frame: "gdb.Frame") -> int:
+    try:
+        return int(frame.read_register("sp")) & ((1 << 64) - 1)
+    except (gdb.error, ValueError):
+        return 0
+
+
+def _entry_key(frame: "gdb.Frame") -> tuple:
+    older = frame.older()
+    try:
+        ret = older.pc() if older is not None else 0
+    except gdb.error:
+        ret = 0
+    return _sp(frame), ret
+
+
+def _inflight_here(frame: "gdb.Frame") -> bool:
+    """Is this allocator entry inside a tracked call that has not returned?
+
+    Decided by the stack, not a counter: a return breakpoint that never fires
+    (GDB drops it across some dlopen calls, longjmp skips it) must not make
+    every later call look nested."""
+    calls = _INFLIGHT.get(_thread_key())
+    if not calls:
+        return False
+    sp, ret = _entry_key(frame)
+    # Deeper on the stack: called from inside it. Same sp and return address:
+    # a tail call (glibc's realloc(NULL, n) branches to malloc after popping
+    # its frame).
+    live = [(bp, (esp, eret)) for bp, (esp, eret) in calls if bp.is_valid() and
+            (not sp or sp < esp or (sp == esp and ret == eret))]
+    if live:
+        _INFLIGHT[_thread_key()] = live
+    else:
+        _INFLIGHT.pop(_thread_key(), None)
+    for bp, _ in calls:
+        if (bp, _) not in live and bp.is_valid():
+            try:
+                bp.delete()
+            except gdb.error:
+                pass
+    return bool(live)
 
 
 def _thread_key() -> int:
@@ -172,12 +226,12 @@ class _ReturnBP(gdb.FinishBreakpoint):
         self.silent = True
         self.kind, self.size, self.frames, self.old = kind, size, frames, old
         self.thread = _thread_key()
-        _INFLIGHT[self.thread] = _INFLIGHT.get(self.thread, 0) + 1
+        _INFLIGHT.setdefault(self.thread, []).append((self, _entry_key(frame)))
 
     def _done(self) -> None:
-        n = _INFLIGHT.get(self.thread, 0) - 1
-        if n > 0:
-            _INFLIGHT[self.thread] = n
+        calls = [c for c in _INFLIGHT.get(self.thread, []) if c[0] is not self]
+        if calls:
+            _INFLIGHT[self.thread] = calls
         else:
             _INFLIGHT.pop(self.thread, None)
 
@@ -196,6 +250,34 @@ class _ReturnBP(gdb.FinishBreakpoint):
 
     def out_of_scope(self):
         self._done()
+
+
+class _StopReturnBP(gdb.Breakpoint):
+    """Return breakpoint for the one allocation the re-run must stop after.
+
+    A FinishBreakpoint that stops makes GDB print "Program stopped."; an
+    ordinary silent breakpoint at the return address does not."""
+
+    def __init__(self, frame, kind: str, size: int, frames: List[Frame], old: int = 0):
+        older = frame.older()
+        super().__init__(f"*{older.pc():#x}", internal=True)
+        self.silent = True
+        self.kind, self.size, self.frames, self.old = kind, size, frames, old
+        self.entry_sp = _sp(frame)
+        self.thread = _thread_key()
+        _INFLIGHT.setdefault(self.thread, []).append((self, _entry_key(frame)))
+
+    def stop(self):
+        if _thread_key() != self.thread or _sp(gdb.newest_frame()) < self.entry_sp:
+            return False  # a deeper (recursive) call returning here
+        _INFLIGHT[self.thread] = [c for c in _INFLIGHT.get(self.thread, []) if c[0] is not self]
+        if not _INFLIGHT[self.thread]:
+            _INFLIGHT.pop(self.thread, None)
+        gdb.post_event(lambda: self.is_valid() and self.delete())
+        return _ReturnBP.stop(self)
+
+    def _done(self) -> None:
+        pass
 
 
 class _EntryBP(gdb.Breakpoint):
@@ -219,7 +301,10 @@ class _EntryBP(gdb.Breakpoint):
             size, old = _arg(0) * _arg(1), 0
         else:  # realloc
             old, size = _arg(0), _arg(1)
-        _ReturnBP(frame, self.kind, size, frames, old)
+        if STOP_AT_SEQ is not None and TRACKER._next_seq() == STOP_AT_SEQ:
+            _StopReturnBP(frame, self.kind, size, frames, old)
+        else:
+            _ReturnBP(frame, self.kind, size, frames, old)
         return False
 
 

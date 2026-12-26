@@ -571,8 +571,34 @@ def _writer_insn(pc: int) -> Optional[Tuple[int, str]]:
     return _insn_before(pc, prefer=r"\bmov|stos|movs|\bstr|\bstp|push|\(|\[")
 
 
+_ENTRY: Optional[int] = None  # the program's entry point (AT_ENTRY); ASLR is off, so it repeats
+
+
+def _entry_point() -> Optional[int]:
+    global _ENTRY
+    try:
+        m = re.search(r"AT_ENTRY\s.*?(0x[0-9a-f]+)", gdb.execute("info auxv", to_string=True))
+        if m:
+            _ENTRY = int(m.group(1), 16)
+    except gdb.error:
+        pass
+    return _ENTRY
+
+
 def _launch_to_entry() -> None:
-    """Re-run the program and stop at its first instruction (output hidden)."""
+    """Re-run the program and stop at its entry point (output hidden)."""
+    entry = _entry_point()
+    if entry:
+        # A silent internal breakpoint: `starti` would print "Program stopped."
+        bp = gdb.Breakpoint(f"*{entry:#x}", internal=True, temporary=True)
+        bp.silent = True
+        try:
+            with gp.quiet():
+                gp.launch()
+        finally:
+            if bp.is_valid():
+                bp.delete()
+        return
     tty = gdb.parameter("inferior-tty") or ""
     gdb.execute("set inferior-tty /dev/null", to_string=True)
     try:
@@ -1311,12 +1337,19 @@ def format_report(r: dict, footer: bool = True) -> str:
     for line in textwrap.wrap(body, width - 4):
         out.append(f"   {_highlight(line)}")
 
-    # the crashing line, with a little context
+    # the line to look at, with a little context: for corruption, the bad
+    # write (the crash comes later, somewhere else); otherwise the crash
     site = r.get("crash_site")
+    label = ""
+    if v["kind"] in ("heap-overflow", "stack-buffer-overflow", "control-flow-hijack"):
+        writes = [st for st in r.get("chain") or [] if st["kind"] == "write"
+                  and (st.get("site") or {}).get("file") and (st.get("site") or {}).get("line")]
+        if writes and _source_context(writes[-1]["site"]):
+            site, label = writes[-1]["site"], "the bad write: "
     ctx = _source_context(site)
     if ctx:
         out.append("")
-        out.append(f"   {C.DIM}{_site(site)}{C.RESET}")
+        out.append(f"   {C.DIM}{label}{_site(site)}{C.RESET}")
         nw = len(str(ctx[-1][0]))
         for n, text in ctx:
             here = n == site["line"]
@@ -1324,6 +1357,14 @@ def format_report(r: dict, footer: bool = True) -> str:
             num = f"{tint}{C.BOLD}{n:>{nw}}{C.RESET}" if here else f"{C.DIM}{n:>{nw}}{C.RESET}"
             code = f"{C.BOLD}{text.rstrip()}{C.RESET}" if here else f"{C.DIM}{text.rstrip()}{C.RESET}"
             out.append(f"   {mark} {num} {C.DIM}│{C.RESET} {code[:width + 20]}")
+        crash_site = r.get("crash_site")
+        if label and crash_site and crash_site is not site:
+            text = f"crashed later in {_site(crash_site)}"
+            line = (r.get("crash_line") or "").strip()
+            room = width - 6 - len(text)
+            if line and room > 12:
+                text += ": " + (line if len(line) <= room else line[:room - 1] + "…")
+            out.append(f"   {C.DIM}{text}{C.RESET}")
 
     story = _story(r)
     if len(story) > 1:
