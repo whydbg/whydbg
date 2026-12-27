@@ -57,6 +57,10 @@ Run the program in GDB as usual. When it crashes, whydbg prints its verdict.
 | `why graph <expr>` | Objects reachable from a variable, dangling pointers marked. | Instant |
 | `why who-wrote <expr>` | Re-runs and lists every write to an address since it was allocated. | Re-run |
 | `why track on`, `why events` | Record heap calls from the start of the next `run`, and list them. | Slows the program |
+| `why func [--trace] [--c]` | The crashing function as it ran: each line with the values it produced and what each pointer was. `--trace` records the whole call. | Instant, or a re-run |
+| `why struct <expr>` | A heap object's layout, recovered from the running program, as a C declaration. | Instant |
+| `why export ida\|binja\|ghidra\|json [path]` | What whydbg learned, as a script for your disassembler: verdict, cause chain, executed code, struct types. | Instant |
+| `why exploit [path] [--c]` | A pwntools exploit draft from the crash: checksec, the cyclic offset or the poisoned free list, the winning request. | Instant |
 | `why ask [question]` | Hands the crash to Claude Code or Codex, which can run GDB commands in this session. | An agent call |
 | `why hints off` | Do not print the verdict on a crash. | |
 
@@ -145,6 +149,54 @@ whydbg ▸ asking Claude Code · read-only GDB access · Ctrl-C stops
 How it works: the agent runs as a child process. It reaches GDB through a `gdb-cmd`
 script in a private temporary directory, which drops request files that GDB serves
 while it waits. GDB runs no server and no threads.
+
+## What IDA and Binary Ninja can't: the code as it ran
+
+A disassembler is static: it shows what a function *could* do. whydbg is inside the
+process, so it shows what it *did* on the way to the crash.
+
+**`why func`** — the crashing function with the runtime values filled in. With source it
+is the source; stripped, it is the disassembly, with function bounds from `.eh_frame` (or,
+where that is missing, from call targets and prologues). `--trace` re-runs and records the
+whole call: how often each line ran, which branches were taken, the memory each instruction
+touched, and what every pointer was — which heap block, from which allocation site, freed
+or not.
+
+```
+(gdb) why func --trace
+ why func  sub_c24  hn+0xc24‥0xd28  bounds from call targets and prologues (stripped)
+ call 1 of 1 · 176 instructions · crashed (SIGSEGV)
+   +c4c     ×7    add x0, x0, #0xdd8      x0 = 0xaaaaaaaa0dd8 "1 add / 2 delete / 3 edit / 4 show"
+   +c74     ×7    b.ne 0xaaaaaaaa0cb8    taken 3/7
+ ▶ +c88     ×4    bl 0xaaaaaaaa0940 <malloc@plt>   returned 0xaaaaaaad1010 heap block (576 B)  ✖ SIGSEGV
+   +c9c     ×3    str x2, [x0, x1, lsl #3]   [0xaaaaaaab2028 (hn)] ← 0xaaaaaaad22a0 heap block (40 B from hn+0xc8c)
+```
+
+**`why struct <ptr>`** — a heap object's layout, recovered from the running program, no
+debug info needed. The blocks from one allocation site are instances of one type; each
+8-byte slot is classified from what they hold. After `why func --trace`, the instructions
+that read and wrote each field are listed too.
+
+```
+struct obj_870 {  /* 48 bytes; 3 live block(s) allocated at sd+0x870 */
+    char text_0[16];           // +0x00 · "apple", "pear"
+    struct obj_870 *next_10;   // +0x10 · 0x…2a0 (same type) · read at sd+0x95c
+    void (*fn_18)();           // +0x18 · <sd+0x818> · written at sd+0x978 · read at sd+0x98c
+    unsigned long n_20;        // +0x20 · 3, 1
+    char *s_28;                // +0x28 · "many", "few"
+};
+```
+
+**`why export ida|binja|ghidra`** — puts all of it into your disassembler: the verdict and
+the cause chain as comments, every executed instruction highlighted with its hit count and
+values, and the recovered struct types. The script rebases itself to wherever the tool
+loaded the binary, so it works at any base. (`why export json` for your own tooling.)
+
+**`why exploit`** — a pwntools draft from what the crash already shows: checksec and what
+it allows, the cyclic offset to the saved return address, or the poisoned free list and the
+`malloc` request that returns a chosen address. A starting point with the gaps marked
+`# TODO`, not a finished exploit. `why func --c` and `why exploit --c` hand the draft to
+Claude Code or Codex to finish and test.
 
 ## For CTF players
 
@@ -301,8 +353,10 @@ minutes.
 - C++: heap verdicts work for `new`/`delete`; STL internals (iterator invalidation,
   `std::string` SSO buffers) are reported as the underlying memory bug, not by name.
 - Heavily optimized code (-O2 and above) loses variables; verdicts fall back to addresses.
-- `why trace` re-runs the program: a crash that depends on timing or randomness may not
-  happen again. Run `why track on` before `run` to record the first run instead.
+- `why trace` and `why func --trace` re-run the program: a crash that depends on timing or
+  randomness may not happen again. Run `why track on` before `run` to record the first run.
+- `why struct` and `why export` recover layouts and names from one run; they are the memory's
+  evidence, not a guarantee. `why exploit` writes a draft, not a working exploit.
 
 ### Core dumps
 
@@ -320,7 +374,7 @@ bad value inside the object a pointer refers to), with the exploitability rating
 ## Development
 
 ```sh
-pytest -q                                      # parser unit tests, no GDB needed
+pytest -q                                      # parser, ELF and decoder unit tests, no GDB needed
 python3 scripts/check-examples.py              # instant verdicts for examples/
 WHYDBG_MODE=trace python3 scripts/check-examples.py   # traced verdicts
 WHYDBG_ASAN=1 python3 scripts/check-examples.py       # ASan builds
