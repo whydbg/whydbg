@@ -5,6 +5,10 @@ Each example declares the expected verdict in its first line:  // expect: <kind>
 (the `why trace` verdict), and optionally `// instant: <kind>` for `why explain`.
 WHYDBG_MODE=trace checks `why trace`; the default checks the instant `why explain`.
 Run inside the Linux dev container (see scripts/check-examples.sh).
+
+Other glibc versions, as a CTF challenge ships them (no debug symbols):
+WHYDBG_GLIBC=build/glibc/2.27 WHYDBG_BINDIR=build/old/2.27 runs binaries built
+on that system against that libc (patchelf sets the loader and rpath).
 """
 
 import glob
@@ -19,6 +23,9 @@ import time
 MODE = os.environ.get("WHYDBG_MODE", "explain")
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BUILD = os.path.join(ROOT, "build")
+GLIBC = os.environ.get("WHYDBG_GLIBC")
+BINDIR = os.environ.get("WHYDBG_BINDIR")
+STRIP = os.environ.get("WHYDBG_STRIP")  # strip -s the binary first (no symbols, no debug info)
 
 
 
@@ -29,8 +36,20 @@ def run(src: str) -> dict:
         head = fh.read(400)
     m = re.search(r"//\s*cflags:\s*(.*)", head)
     extra = m.group(1).split() if m else []
-    subprocess.run([cc, "-g", "-O0", "-fno-omit-frame-pointer", "-w", "-o", exe, src,
-                    "-lpthread", *extra], check=True)
+    if BINDIR:
+        import shutil
+        exe = os.path.join(BUILD, "glibc-run", os.path.basename(exe))
+        os.makedirs(os.path.dirname(exe), exist_ok=True)
+        shutil.copy(os.path.join(BINDIR, os.path.basename(exe)), exe)
+    else:
+        subprocess.run([cc, "-g", "-O0", "-fno-omit-frame-pointer", "-w", "-o", exe, src,
+                        "-lpthread", *extra], check=True)
+    if STRIP:
+        subprocess.run(["strip", "-s", exe], check=True)
+    if GLIBC:
+        lib = os.path.abspath(GLIBC)
+        subprocess.run(["patchelf", "--set-interpreter", os.path.join(lib, "ld.so"),
+                        "--force-rpath", "--set-rpath", lib, exe], check=True)
     t0 = time.time()
     try:
         out = subprocess.run(

@@ -18,7 +18,8 @@ from __future__ import annotations
 import json
 import os
 import re
-from typing import List, Optional
+import struct
+from typing import Dict, List, Optional
 
 import gdb  # type: ignore
 
@@ -477,18 +478,44 @@ def is_live() -> bool:
     return bool(gdb.selected_inferior().pid) and connection_type() != "core"
 
 
-def _heap_range() -> Optional[tuple]:
+def mappings() -> List[tuple]:
+    """(start, end, perms, path) of every mapping: /proc for a local process,
+    `info proc mappings` for gdbserver and other remote targets."""
     inf = gdb.selected_inferior()
+    out = []
     if inf.pid and connection_type() == "native":
         try:
             with open(f"/proc/{inf.pid}/maps") as fh:
                 for line in fh:
-                    if line.rstrip().endswith("[heap]"):
-                        lo, hi = line.split()[0].split("-")
-                        return int(lo, 16), int(hi, 16)
+                    parts = line.split(None, 5)
+                    lo, hi = parts[0].split("-")
+                    out.append((int(lo, 16), int(hi, 16), parts[1],
+                                parts[5].strip() if len(parts) > 5 else ""))
+            return out
         except OSError:
             pass
-    # Core dumps and remote targets: ask glibc where the heap is.
+    try:
+        text = gdb.execute("info proc mappings", to_string=True)
+    except gdb.error:
+        return out
+    for line in text.splitlines():
+        f = line.split()
+        if len(f) >= 4 and f[0].startswith("0x"):
+            try:
+                lo, hi = int(f[0], 16), int(f[1], 16)
+            except ValueError:
+                continue
+            perms = f[4] if len(f) > 4 and re.fullmatch(r"[r-][w-][x-][ps]", f[4]) else ""
+            path = f[-1] if not f[-1].startswith("0x") and f[-1] != perms else ""
+            out.append((lo, hi, perms, path))
+    return out
+
+
+def _heap_range() -> Optional[tuple]:
+    for lo, hi, _perms, path in mappings():
+        if path == "[heap]":
+            return lo, hi
+    # Core dumps: ask glibc where the heap is.
     try:
         base = int(gdb.parse_and_eval("mp_.sbrk_base"))
         top = int(gdb.parse_and_eval("main_arena.top"))
@@ -500,8 +527,48 @@ def _heap_range() -> Optional[tuple]:
     return None
 
 
-def _arena() -> Optional[heapmod.ArenaInfo]:
-    """Read main_arena via libc debug symbols. None when symbols are missing."""
+def _libc_path() -> Optional[str]:
+    for _lo, _hi, _perms, path in mappings():
+        name = os.path.basename(path)
+        if name.startswith("libc.so") or re.fullmatch(r"libc-2\.\d+\.so", name):
+            return path
+    for objfile in gdb.objfiles():
+        name = os.path.basename(objfile.filename or "")
+        if name.startswith("libc.so") or re.fullmatch(r"libc-2\.\d+\.so", name):
+            return objfile.filename
+    return None
+
+
+_LAYOUT_CACHE: Dict[str, heapmod.Layout] = {}
+
+
+def glibc_layout() -> heapmod.Layout:
+    """The glibc version of the loaded libc (also a CTF challenge's own libc,
+    found through its banner string), which decides the heap layout."""
+    path = _libc_path()
+    if not path:
+        return heapmod.CURRENT
+    if path in _LAYOUT_CACHE:
+        return _LAYOUT_CACHE[path]
+    ver = None
+    try:
+        with open(path, "rb") as fh:
+            m = re.search(rb"release version (2)\.(\d+)", fh.read())
+        if m:
+            ver = (int(m.group(1)), int(m.group(2)))
+    except OSError:
+        pass
+    if ver is None:
+        try:
+            ver = tuple(int(x) for x in gdb.parse_and_eval("(char*)__libc_version").string().split(".")[:2])
+        except (gdb.error, ValueError):
+            ver = heapmod.CURRENT.version
+    layout = heapmod.Layout(ver)
+    _LAYOUT_CACHE[path] = layout
+    return layout
+
+
+def _arena_from_symbols() -> Optional[heapmod.ArenaInfo]:
     try:
         ma = gdb.parse_and_eval("main_arena")
         top = int(ma["top"])
@@ -517,11 +584,63 @@ def _arena() -> Optional[heapmod.ArenaInfo]:
     return heapmod.ArenaInfo(top, fastbins, bin_vals, bins_addr)
 
 
+_ARENA_ADDR: Dict[tuple, int] = {}
+
+
+def _arena_by_search(rng: tuple, layout: heapmod.Layout) -> Optional[heapmod.ArenaInfo]:
+    """Find main_arena in libc's writable data: no debug symbols needed."""
+    maps = mappings()
+    libc = _libc_path()
+    regions = []
+    for i, (lo, hi, perms, path) in enumerate(maps):
+        if path == libc and "w" in perms:
+            regions.append((lo, hi))
+            # .bss continues in the anonymous mapping right after
+            if i + 1 < len(maps) and not maps[i + 1][3] and maps[i + 1][0] == hi:
+                regions.append(maps[i + 1][:2])
+    words_needed = (layout.arena_top_offset + 16 + (2 * heapmod.NBINS - 2) * 8) // 8 + 4
+    key = (libc, rng[0])
+    for lo, hi in regions:
+        if key in _ARENA_ADDR and not lo <= _ARENA_ADDR[key] < hi:
+            continue
+        try:
+            raw = _read(lo, hi - lo)
+        except gdb.MemoryError:
+            continue
+        words = list(struct.unpack("<%dQ" % (len(raw) // 8), raw[:len(raw) // 8 * 8]))
+        addr = _ARENA_ADDR.get(key)
+        if addr is None:
+            addr = heapmod.find_arena(words, lo, rng[0], rng[1], layout)
+        if addr is None:
+            continue
+        _ARENA_ADDR[key] = addr
+        i = (addr - lo) // 8
+        return heapmod.arena_from_words(words[i:i + words_needed], addr, layout)
+    return None
+
+
+def _arena(rng: Optional[tuple] = None, layout: Optional[heapmod.Layout] = None) -> Optional[heapmod.ArenaInfo]:
+    """main_arena from libc debug symbols, else found by searching libc's data."""
+    a = _arena_from_symbols()
+    if a is not None or rng is None:
+        return a
+    try:
+        return _arena_by_search(rng, layout or glibc_layout())
+    except (gdb.error, struct.error):
+        return None
+
+
 def current_heap() -> heapmod.Heap:
     rng = _heap_range()
     if rng is None:
         raise gdb.GdbError("whydbg: no [heap] mapping (process not running, or no malloc yet)")
-    return heapmod.parse_heap(_read, rng[0], rng[1], _arena())
+    global LAST_ARENA
+    layout = glibc_layout()
+    LAST_ARENA = _arena(rng, layout)
+    return heapmod.parse_heap(_read, rng[0], rng[1], LAST_ARENA, layout)
+
+
+LAST_ARENA: Optional[heapmod.ArenaInfo] = None
 
 
 # ---------------------------------------------------------------- formatting
@@ -557,7 +676,7 @@ def cmd_heap(as_json: bool) -> None:
         print(json.dumps(h.to_dict()))
         return
     print(f"heap 0x{h.start:x}-0x{h.end:x}  chunks={len(h.chunks)}  "
-          f"arena={'main_arena' if h.arena_parsed else 'unavailable (install libc debug symbols)'}")
+          f"{h.layout.name}, arena={'main_arena' if h.arena_parsed else 'not found'}")
     for c in h.chunks:
         print(_fmt_chunk(c))
     for i in h.issues:

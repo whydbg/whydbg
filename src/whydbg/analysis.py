@@ -20,6 +20,7 @@ import gdb  # type: ignore
 from whydbg import gdb_plugin as gp
 from whydbg import timeline as tl
 from whydbg import heap as heapmod
+from whydbg import exploit as xp
 from whydbg.tracker import Allocation, Frame
 
 MASK64 = (1 << 64) - 1
@@ -120,7 +121,28 @@ def abort_message(frames: List["gdb.Frame"]) -> Optional[str]:
                     continue
                 if "%" not in text:
                     return text.strip()
-    return None
+    return _abort_msg_var()
+
+
+def _abort_msg_var() -> Optional[str]:
+    """Without libc debug symbols: glibc copies the message into __abort_msg
+    (an exported symbol) before it aborts. struct { unsigned size; char msg[]; }"""
+    try:
+        p = int(gdb.parse_and_eval("*(unsigned long *)&__abort_msg")) & MASK64
+        if not p:
+            return None
+        raw = gp._read(p + 4, 256)
+    except Exception:
+        return None
+    text = raw.split(b"\0", 1)[0].decode("utf-8", "replace").strip()
+    # glibc < 2.26: "*** Error in `./prog': double free or corruption (fasttop): 0x... ***"
+    m = re.match(r"\*\*\* Error in `[^']*': (.*?)(?:: 0x[0-9a-f]+)? \*\*\*", text)
+    if m:
+        return m.group(1)
+    m = re.match(r"\*\*\* (.*?) \*\*\*", text)  # "*** stack smashing detected ***: terminated"
+    if m:
+        return m.group(1)
+    return text or None
 
 
 def bad_values(sig: dict) -> List[Tuple[int, str]]:
@@ -357,16 +379,40 @@ def _data_object(addr: int) -> Optional[Tuple[str, int, int]]:
     try:
         out = gdb.execute(f"info symbol {addr:#x}", to_string=True)
     except gdb.error:
-        return None
-    m = re.match(r"(\S+)(?: \+ (\d+))? in section (\.\w+)", out)
-    if not m or m.group(3) not in (".data", ".rodata", ".bss", ".data.rel.ro"):
-        return None
+        out = ""
+    m = re.match(r"(\S+)(?: \+ (\d+))? in section (\.[\w.]+)", out)
+    if not m or not m.group(3).startswith((".data", ".rodata", ".bss")):
+        return _data_object_from_debug(addr)
     name, off = m.group(1), int(m.group(2) or 0)
     sym = gdb.lookup_static_symbol(name) or gdb.lookup_global_symbol(name)
     if sym is None:
         return None
     size = sym.type.sizeof
     return (name, addr - off, size) if off < size else None
+
+
+def _data_object_from_debug(addr: int) -> Optional[Tuple[str, int, int]]:
+    """Fallback when the ELF symbol table does not name it: the static and
+    global variables of the crashing compilation unit, from the debug info."""
+    try:
+        block = gdb.selected_frame().block()
+    except (gdb.error, RuntimeError):
+        return None
+    for b in (block.static_block, block.global_block):
+        if b is None:
+            continue
+        for sym in b:
+            if not sym.is_variable:
+                continue
+            try:
+                v = sym.value()
+                start = int(v.address) & MASK64
+            except Exception:
+                continue
+            size = sym.type.sizeof
+            if start <= addr < start + size:
+                return sym.name, start, size
+    return None
 
 
 def _looks_like_pointer_half(v: int) -> bool:
@@ -521,6 +567,69 @@ def stack_arrays(f: "gdb.Frame") -> List[dict]:
             break
         block = block.superblock
     return out
+
+
+def read_upto(addr: int, size: int) -> bytes:
+    """Read up to size bytes, stopping at the first unmapped page."""
+    out = b""
+    while len(out) < size:
+        n = min(size - len(out), 0x1000 - ((addr + len(out)) & 0xfff))
+        try:
+            out += gp._read(addr + len(out), n)
+        except Exception:
+            break
+    return out
+
+
+def smash_caller(words: int = 0x400, callee: str = "__stack_chk_fail") -> Optional[int]:
+    """The return address into the program just after `call <callee>` (any
+    PLT call when callee is "@plt"), found on the stack: the unwinder often
+    stops inside glibc's abort path (no libc symbols, or a frame it cannot
+    step through)."""
+    text = _text_ranges()
+    if not text:
+        return None
+    try:
+        sp = int(gdb.parse_and_eval("$sp")) & MASK64
+    except gdb.error:
+        return None
+    raw = read_upto(sp, words * 8)
+    for (w,) in struct.iter_unpack("<Q", raw[:len(raw) // 8 * 8]):
+        if not any(lo <= w < hi for lo, hi in text):
+            continue
+        prev = _insn_before(w)
+        if prev and callee in prev[1] and prev[1].split()[0] in ("bl", "call", "callq", "blr"):
+            return w
+    return None
+
+
+def site_at(pc: int) -> Tuple[Optional[dict], List[dict]]:
+    """Source site and local arrays (name, size) of the function containing pc."""
+    sal = gdb.find_pc_line(pc - 1)
+    try:
+        block = gdb.block_for_pc(pc - 1)
+    except RuntimeError:
+        block = None
+    fn = None
+    arrays = []
+    b = block
+    while b is not None and not (b.is_global or b.is_static):
+        for sym in b:
+            if sym.is_variable and sym.type.strip_typedefs().code == gdb.TYPE_CODE_ARRAY:
+                arrays.append({"name": sym.name, "addr": None, "size": sym.type.sizeof,
+                               "type": str(sym.type)})
+        if b.function:
+            fn = b.function.name
+            break
+        b = b.superblock
+    if fn is None:
+        try:
+            fn = gdb.execute(f"info symbol {pc:#x}", to_string=True).split()[0]
+        except (gdb.error, IndexError):
+            fn = None
+    site = Frame(pc, fn, sal.symtab.filename if sal.symtab else None,
+                 sal.line if sal.symtab else None).to_dict()
+    return site, arrays
 
 
 # --------------------------------------------------------- re-execution
@@ -1412,7 +1521,21 @@ def explain_crash(rerun: bool = True) -> dict:
         "retracked": retracked,
         "fault_addr_guess": guess_fault_addr(sig),
         "target": gp.connection_type(),
+        "stack_smashed": bool(smash),
     }
+    if user is None and sig.get("signo") == 6 and not smash:
+        ret = smash_caller(callee="@plt")
+        if ret is not None:
+            site, _arrays = site_at(ret)
+            report["crash_site"] = site
+    if not smash and "stack smashing" in (report["abort_message"] or ""):
+        ret = smash_caller()
+        if ret is not None:
+            site, arrays = site_at(ret)
+            report["stack_smashed"] = True
+            report["crash_site"] = site
+            report["stack_arrays"] = arrays
+            report["crash_line"] = None
     try:
         h = gp.current_heap()
     except gdb.GdbError:
@@ -1448,8 +1571,18 @@ def explain_crash(rerun: bool = True) -> dict:
                 locs.setdefault(i.addr + 8, "chunk size field was overwritten")
             elif "fd overwrite" in i.message:
                 locs.setdefault(i.addr + 16, "free-list pointer was overwritten")
+        try:
+            xp.set_fastbin_heads(gp.LAST_ARENA)
+            for prim in xp.heap_primitives(gp._read, h, lambda a: ""):
+                if prim["kind"] == "poisoned":
+                    link = xp.find_link(gp._read, h, prim["target"])
+                    if link:
+                        locs.setdefault(link[0], "free-list pointer was overwritten")
+        except Exception:
+            pass
     report["suspect_locations"] = [{"addr": a, "reason": r} for a, r in locs.items()]
     report["code_as_data"] = code_as_data(sig, values, user)
+    report["return_hijack"] = return_hijack(sig, report) if not report.get("indirect_call") else None
     try:
         report["null_operand"] = null_operand(user, sig.get("fault_addr", report["fault_addr_guess"])) if user else None
     except Exception:
@@ -1475,9 +1608,196 @@ def explain_crash(rerun: bool = True) -> dict:
     if report["rerun"] is not None and crashed_in_alloc:
         gp.TRACKER.undo_last_free()  # the re-run crashed inside the same free()
     report["verdict"], report["chain"] = _verdict(report, h)
+    try:
+        report["exploit"] = exploit_facts(report, h, user)
+    except Exception as e:  # never lose the verdict over the extras
+        report["exploit"] = {"error": str(e)}
     if rerun:  # the crash hint's quick look (no re-run) is not worth reusing
         gp.LAST_REPORT = (gp.STOP_ID, report)
     return report
+
+
+# ------------------------------------------------------------ exploitation
+
+def return_hijack(sig: dict, r: dict) -> Optional[dict]:
+    """The program counter is not code and came from a `ret`: the link register
+    (aarch64) or the qword just popped (x86-64) holds it."""
+    if sig.get("signo") not in (4, 7, 11):
+        return None
+    pc = r["pc"]
+    arch = gdb.selected_frame().architecture().name()
+    if readable(pc) and not ("aarch64" in arch and pc % 4):
+        return None
+    try:
+        sp = int(gdb.parse_and_eval("$sp")) & MASK64
+        if "aarch64" in arch:
+            value = int(gdb.parse_and_eval("$x30")) & MASK64
+            if value & MASK56 != pc & MASK56:  # TBI: the top byte is dropped from pc
+                return None
+            # the frame record (x29, x30) was loaded from the stack: find the slot
+            data = read_upto(sp - 0x400, 0x800)
+            i = data.find(struct.pack("<Q", value))
+            if i < 0:
+                return None
+            slot = sp - 0x400 + i
+        else:
+            slot = sp - 8
+            value = struct.unpack("<Q", gp._read(slot, 8))[0]
+            if value != pc:
+                return None
+    except (gdb.error, gdb.MemoryError, struct.error):
+        return None
+    out = {"slot": slot, "value": value, "run_start": None}
+    # the overflowing bytes: walk back from the slot while the bytes look like input
+    data = read_upto(slot - 0x400, 0x408)
+    end = len(data) - 8
+    k = end
+    while k > 0 and 0x20 <= data[k - 1] < 0x7F:
+        k -= 1
+    if end - k >= 8 and xp.controlled(value):
+        out["run_start"] = slot - (end - k)
+    return out
+
+
+def _is_store(pc: int) -> bool:
+    """Does the instruction at pc write memory?"""
+    try:
+        insn = gdb.execute(f"x/i {pc:#x}", to_string=True).split(":", 1)[-1].strip()
+    except gdb.error:
+        return False
+    insn = insn.lstrip("=> ").strip()
+    m = insn.split(None, 1)
+    if not m:
+        return False
+    op, args = m[0], (m[1] if len(m) > 1 else "")
+    if op.startswith(("st", "cas", "swp", "ldadd")):  # aarch64
+        return op.startswith(("st", "cas", "swp", "ldadd")) and "[" in args
+    if op.startswith(("cmp", "test", "lea", "nop", "push", "call", "jmp")):
+        return False
+    if "(" in args:  # AT&T: the destination is the last operand
+        return "(" in args.rsplit(",", 1)[-1]
+    if "[" in args:  # Intel
+        return "[" in args.split(",", 1)[0]
+    return False
+
+
+def _name_addr(addr: int) -> str:
+    """What an address is: a symbol, or the mapping it is in."""
+    try:
+        out = gdb.execute(f"info symbol {addr:#x}", to_string=True).strip()
+        if not out.startswith("No symbol"):
+            return out.replace(" in section ", " in ")
+    except gdb.error:
+        pass
+    for lo, hi, perms, path in gp.mappings():
+        if lo <= addr < hi:
+            name = os.path.basename(path) if path else "anonymous memory"
+            return f"{name} {perms}".strip()
+    return "unmapped"
+
+
+def _find_bytes(value: int, user: Optional["gdb.Frame"], h: Optional[heapmod.Heap]) -> Optional[str]:
+    """Where else the same 8 bytes sit: a local array or a heap block, i.e.
+    where the input landed."""
+    needle = struct.pack("<Q", value & MASK64)
+    f, frames = user, []
+    while f is not None and len(frames) < 6:
+        frames.append(f)
+        try:
+            f = f.older()
+        except gdb.error:
+            break
+    for fr in frames:
+        for arr in stack_arrays(fr):
+            if not arr["addr"]:
+                continue
+            data = read_upto(arr["addr"], arr["size"] + 64)
+            i = data.find(needle)
+            if i >= 0:
+                past = f", {i - arr['size']} bytes past its end" if i >= arr["size"] else ""
+                return f"at offset {i} of `{arr['name']}` in {fr.name() or '??'}{past}"
+    if h is not None:
+        for c in h.chunks:
+            if c.is_top or c.size > 0x100000:
+                continue
+            data = read_upto(c.user, c.size - 8)
+            i = data.find(needle)
+            if i >= 0:
+                return f"at offset {i} of the {c.size - 8}-byte heap block at 0x{c.user:x}"
+    return None
+
+
+def exploit_facts(r: dict, h: Optional[heapmod.Heap], user: Optional["gdb.Frame"]) -> dict:
+    """What the crash gives an attacker: rating, input bytes recognised in the
+    bad values (and their cyclic offset), heap primitives, mitigations."""
+    kind = r["verdict"]["kind"]
+    facts: dict = {"lines": []}
+    pc = r["pc"]
+    # values that the input may have reached
+    vals: List[Tuple[str, int]] = [(b["source"], b["value"]) for b in r["bad_values"]]
+    ic = r.get("indirect_call") or {}
+    if ic.get("target") is not None:
+        vals.append(("call target", ic["target"]))
+    rh = r.get("return_hijack") or {}
+    if rh:
+        vals.insert(0, ("return address", rh["value"]))
+    for i in r["heap_issues"]:
+        if "corrupt chunk size" in i["message"]:
+            vals.append((f"size field of the chunk at 0x{i['addr']:x}", int(i["message"].rsplit(" ", 1)[-1], 16)))
+    for loc in r["suspect_locations"][:4]:
+        try:
+            raw = struct.unpack("<Q", gp._read(loc["addr"] & ~7, 8))[0]
+        except Exception:
+            continue
+        if all(raw != v for _, v in vals):
+            vals.append((f"qword at 0x{loc['addr'] & ~7:x}", raw))
+    seen = set()
+    for what, v in vals:
+        if v in seen:
+            continue
+        seen.add(v)
+        how = xp.controlled(v)
+        if not how:
+            continue
+        facts["controlled"] = True
+        if what in ("program counter", "call target", "return address"):
+            facts["pc_controlled"] = True
+        line = f"{what} = 0x{v:x}: {how}"
+        found = _find_bytes(v, user, h)
+        if found and what not in ("program counter", "return address"):
+            line += f"; the same bytes are {found}"
+        elif found:
+            line += f"; the bytes are {found}"
+        facts["lines"].append(line)
+    if rh:
+        facts["lines"] = [l for l in facts["lines"] if not l.startswith("program counter")]
+    if kind == "control-flow-hijack" and not facts.get("pc_controlled") and not readable(pc):
+        facts["lines"].append(f"program counter = 0x{pc:x} ({_name_addr(pc)})")
+    if r["signal"].get("signo") in (7, 11) and readable(pc):
+        facts["write"] = _is_store(pc)
+    facts["indirect_call"] = bool(ic)
+    # heap: poisoned free lists, double links, who gets a freed block next
+    if h is not None:
+        xp.set_fastbin_heads(gp.LAST_ARENA)
+        for prim in xp.heap_primitives(gp._read, h, _name_addr):
+            facts["lines"].append(prim["text"])
+            if prim["kind"] == "poisoned":
+                facts["poisoned"] = True
+        if kind in ("use-after-free", "memory-corruption", "double-free"):
+            for p in r["pointers"] + [{"value": loc["addr"]} for loc in r["suspect_locations"]]:
+                c = _free_chunk(h, p["value"])
+                nxt = xp.next_owner(h, c, gp._read) if c is not None else None
+                if nxt:
+                    facts["lines"].append(f"the freed block 0x{c.user:x} is {_where_free(c)}: {nxt}")
+                    break
+    level, why = xp.rate(kind, facts)
+    facts["rating"], facts["reason"] = level, why
+    exe = gdb.current_progspace().filename
+    cs = xp.checksec(exe) if exe else None
+    if cs:
+        facts["checksec"] = cs
+    facts["glibc"] = h.layout.name if h is not None else None
+    return facts
 
 
 def _fsite(frames) -> str:
@@ -1500,7 +1820,7 @@ def _verdict(r: dict, h: Optional[heapmod.Heap] = None) -> Tuple[dict, List[dict
         return {"kind": kind, "text": text, **extra}, steps
 
     # A. stack canary
-    if any(f.get("func") == "__stack_chk_fail" for f in r["backtrace"]):
+    if r.get("stack_smashed") or any(f.get("func") == "__stack_chk_fail" for f in r["backtrace"]):
         arrays = r.get("stack_arrays") or []
         arr = max(arrays, key=lambda x: x["size"]) if arrays else None
         text = f"stack buffer overflow in {_site(r['crash_site'])}"
@@ -1604,7 +1924,9 @@ def _verdict(r: dict, h: Optional[heapmod.Heap] = None) -> Tuple[dict, List[dict
             owners = [a for a in gp.TRACKER.allocations if a.addr < w["addr"] and a.live]
             owner = max(owners, key=lambda a: a.addr) if owners else None
             vp = None
-        into = ("the next chunk's header" if any(m is w for m in meta) else "the next block")
+        link = any("free-list" in x["reason"] and (x["addr"] & ~7) == w["addr"] for x in r["suspect_locations"])
+        into = ("the free-list link of the freed chunk after it (tcache poisoning)" if link
+                else "the next chunk's header" if any(m is w for m in meta) else "the next block")
         text = (f"heap overflow: {_site(w['site'])} wrote past the end of "
                 + (f"the {owner.size}-byte block from {_fsite(owner.alloc.frames)}" if owner else "a heap block")
                 + (f" (through `{vp['name']}`)" if vp else "")
@@ -1720,6 +2042,20 @@ def _verdict(r: dict, h: Optional[heapmod.Heap] = None) -> Tuple[dict, List[dict
             text += f" (could not re-run to find the writer: {r['rerun']['error']})"
         return done("control-flow-hijack", text, steps, slot=slot)
 
+    # G3. a return to a value that is not code: a saved return address was overwritten
+    ret = r.get("return_hijack")
+    if ret:
+        pc = ret["value"]
+        ctl = xp.controlled(pc)
+        text = (f"the program returned to 0x{pc:x}, which is not code: the saved return address "
+                f"at 0x{ret['slot']:x} on the stack was overwritten")
+        if ctl:
+            text += f" with {ctl}"
+        if ret.get("run_start") is not None:
+            text += (f"; the overwriting data starts {ret['slot'] - ret['run_start']} bytes before it "
+                     f"(0x{ret['run_start']:x}): a stack buffer overflow without a canary")
+        return done("control-flow-hijack", text, [], slot=ret["slot"])
+
     # H. no allocation history (the instant `why`, or a core dump): read the heap as it is
     if h is not None and not gp.TRACKER.events:
         v = _verdict_from_memory(r, h)
@@ -1803,11 +2139,17 @@ def _data_owner(h: heapmod.Heap, addr: int) -> Optional[heapmod.Chunk]:
 def _free_chunk(h: heapmod.Heap, addr: int) -> Optional[heapmod.Chunk]:
     """The free chunk (in a bin, or marked free) whose user data covers addr."""
     c = _data_owner(h, addr)
-    return c if c is not None and c.state == "free" else None
+    if c is None or c.state != "free":
+        return None
+    # With the arena read, a free chunk sits in some bin; one that is only
+    # marked free by its neighbour's PREV_INUSE bit means a corrupted header.
+    if h.arena_parsed and not c.bins:
+        return None
+    return c
 
 
 def _where_free(c: heapmod.Chunk) -> str:
-    return f"in {c.bins[0]}" if c.bins else "free"
+    return f"in {c.bins[0]}" if c.bins else "marked free by the next chunk's header"
 
 
 def _freed_operand(r: dict) -> Optional[Tuple[str, int]]:
@@ -1874,6 +2216,43 @@ def _verdict_from_memory(r: dict, h: heapmod.Heap) -> Optional[dict]:
         if r["abort_message"]:
             text += f"; glibc then aborted: \"{r['abort_message']}\""
         return {"kind": "heap-overflow", "text": text + "." + live_hint}
+    # free() of a value free() itself wrote into a freed chunk: the pointer was
+    # read out of freed memory (the tcache `key`, or a free-list link)
+    fo = _freed_operand(r) if ("free" in msg or "double free" in msg) else None
+    tc = h.chunks[0] if h.chunks and h.layout.tcache and h.chunks[0].size == h.layout.tcache_chunk_size else None
+    if fo and tc is not None and fo[1] == tc.user:
+        return {"kind": "use-after-free",
+                "text": f"use-after-free: {site} frees `{fo[0]}` = 0x{fo[1]:x}, the address of glibc's "
+                        f"tcache, which free() writes into every freed chunk as its `key`: `{fo[0]}` "
+                        f"was read out of a block that was already freed; glibc aborted: \"{msg}\"."
+                        + live_hint}
+    # A free list that leaves the heap: its link was overwritten (tcache poisoning)
+    xp.set_fastbin_heads(gp.LAST_ARENA)
+    for prim in xp.heap_primitives(gp._read, h, _name_addr):
+        if prim["kind"] != "poisoned":
+            continue
+        link = xp.find_link(gp._read, h, prim["target"])
+        if link is None:
+            continue
+        pos, raw = link
+        owner = next((c for c in h.chunks if c.contains(pos)), None)
+        src = xp.overflow_source(gp._read, h, pos)
+        at = (f"the first qword of the freed block at 0x{owner.user:x}" if pos == owner.user
+              else f"0x{pos:x} (in the block at 0x{owner.user:x})")
+        text = (f"free-list corruption: {prim['list']} leads to 0x{prim['target']:x}, because the link "
+                f"in {at} holds 0x{raw:x}{_ascii(raw)}")
+        if src is not None:
+            text += (f", written past the end of the block at 0x{src.user:x} ({src.size - 8} usable "
+                     f"bytes) just before it, {pos - src.user} bytes from its start: a heap overflow "
+                     f"over a freed chunk ("
+                     + ("a fastbin attack" if prim["list"].startswith("fastbin") else "tcache poisoning") + ")")
+            kind = "heap-overflow"
+        else:
+            text += ": something wrote into the chunk while it was free (use-after-free or overflow)"
+            kind = "memory-corruption"
+        if msg:
+            text += f"; glibc aborted: \"{msg}\""
+        return {"kind": kind, "text": text + "." + live_hint}
     # glibc's own checks name the bug
     if "double free detected" in msg or "(fasttop)" in msg:
         fo = _freed_operand(r)
@@ -2061,6 +2440,24 @@ def format_report(r: dict, footer: bool = True) -> str:
             if line and room > 12:
                 text += ": " + (line if len(line) <= room else line[:room - 1] + "…")
             out.append(f"   {C.DIM}{text}{C.RESET}")
+
+    ex = r.get("exploit") or {}
+    if ex.get("rating") and bad:
+        colors = {"EXPLOITABLE": C.RED + C.BOLD, "LIKELY": C.RED, "POSSIBLE": C.YELLOW}
+        out.append("")
+        out.append(f"   {C.BOLD}Exploitability{C.RESET}  {colors.get(ex['rating'], C.DIM)}{ex['rating']}{C.RESET}"
+                   f"  {C.DIM}{ex['reason']}{C.RESET}")
+        for line in ex.get("lines", [])[:6]:
+            wrapped = textwrap.wrap(line, width - 8)
+            for k, part in enumerate(wrapped):
+                out.append(f"   {'▸' if k == 0 else ' '} {_highlight(part)}")
+        tags = []
+        if ex.get("checksec"):
+            tags.append(xp.checksec_text(ex["checksec"]))
+        if ex.get("glibc"):
+            tags.append(ex["glibc"])
+        if tags:
+            out.append(f"   {C.DIM}{' · '.join(tags)}{C.RESET}")
 
     story = _story(r)
     if len(story) > 1:

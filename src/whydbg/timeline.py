@@ -230,7 +230,7 @@ KIND_TITLE = {
     "stack-buffer-overflow": "stack buffer overflow",
     "null-deref": "null pointer dereference",
     "memory-corruption": "memory corruption",
-    "control-flow-hijack": "function pointer overwritten",
+    "control-flow-hijack": "control-flow hijack",
     "out-of-bounds": "out-of-bounds access",
     "type-confusion": "type confusion (code used as data)",
     "uninitialized": "uninitialized memory",
