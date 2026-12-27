@@ -192,7 +192,10 @@ for a, text in DATA["comments"]:
     if not old or text not in old:
         listing.setComment(addr, CodeUnit.PRE_COMMENT, (old + "\\n" if old else "") + text)
 for a, hits in DATA["coverage"]:
-    setBackgroundColor(toAddr(a + delta), Color(200, 240, 200))
+    try:
+        setBackgroundColor(toAddr(a + delta), Color(200, 240, 200))  # no-op when headless
+    except Exception:
+        pass
 dtm = currentProgram.getDataTypeManager()
 for decl in DATA["decls"]:
     try:
