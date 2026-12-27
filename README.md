@@ -208,6 +208,39 @@ rewind. Software record single-steps, so it can be slow and, on a glibc abort
 (`free(): double free detected`), GDB's own recorder is fragile — whydbg stops
 at the abort so the history survives and GDB does not.
 
+### Guarded: `why guard` — ASan without a rebuild
+
+ASan catches a use-after-free or overflow at the access, not at a later crash —
+but it needs you to recompile. `why guard` does the same on the binary you
+already have:
+
+```
+(gdb) break main
+(gdb) run
+(gdb) why guard on
+(gdb) continue
+
+ ✖ USE AFTER FREE ─────────────────────── guard · caught live, before the crash
+   the program just touched 0x5555...2a0, inside a 32-byte block that it had
+   already freed; the block was allocated at main (conn.c:6) and freed at
+   main (conn.c:9). This is a use-after-free, caught at the access.
+   the access: main (conn.c:10)
+   ▶ 10 │     c->close(c);
+```
+
+It reuses the `malloc`/`free` hooks: on each `free` it puts a hardware
+watchpoint on the freed block, and on each `malloc` one on the bytes just past
+it. The instant the program reads or writes there, GDB stops and whydbg names
+the block's allocate and free sites — before the eventual crash, or when there
+would never be one. Allocator and libc accesses (free writing its freelist,
+malloc reusing the chunk) pass through, so a stop is a real bug.
+
+A hardware watchpoint covers 8 bytes, and there are only a few, so the guard
+watches the first 8 bytes of each freed block (its first field, a vtable, a
+freelist pointer — what a use-after-free usually touches) and the 8-byte
+redzone past each live block (where a linear overflow lands first), over a
+rolling window of the most recent blocks. No recompile, no special allocator.
+
 ## Ask Claude Code or Codex
 
 With `claude` or `codex` installed and logged in, `why ask` hands the crash to the

@@ -360,11 +360,14 @@ class _ReturnSiteBP(gdb.Breakpoint):
         ret = _retval()
         if call.kind == "realloc":
             if call.old and ret:
-                TRACKER.on_free(call.old, call.frames, kind="realloc", thread=call.thread)
+                fev = TRACKER.on_free(call.old, call.frames, kind="realloc", thread=call.thread)
+                _guard_on_free(fev)
             elif call.old and not call.size:  # realloc(p, 0) frees p
-                TRACKER.on_free(call.old, call.frames, thread=call.thread)
+                fev = TRACKER.on_free(call.old, call.frames, thread=call.thread)
+                _guard_on_free(fev)
                 return False
         ev = TRACKER.on_alloc(call.kind, ret, call.size, call.frames, thread=call.thread)
+        _guard_on_alloc(ret, call.size)
         _probe(ev.seq)
         return STOP_AT_SEQ is not None and ev.seq == STOP_AT_SEQ
 
@@ -407,6 +410,7 @@ class _EntryBP(gdb.Breakpoint):
         frames = _caller_frames(frame)
         if self.kind == "free":
             ev = TRACKER.on_free(_arg(0), frames, thread=_thread_key())
+            _guard_on_free(ev)
             _probe(ev.seq)
             return STOP_AT_SEQ is not None and ev.seq == STOP_AT_SEQ
         if self.kind == "malloc":
@@ -448,6 +452,107 @@ def track_off() -> None:
     while _BREAKPOINTS:
         _BREAKPOINTS.pop().delete()
     _drop_return_sites()
+
+
+# ----------------------------------------------- live guard (ASan without rebuild)
+
+# `why guard` catches a use-after-free or heap overflow the instant the program
+# touches the wrong memory -- long before the eventual crash, or when there
+# would never be one. It reuses the malloc/free hooks (track_on) and puts a
+# hardware watchpoint on each freed block and on the bytes just past each live
+# block. Watchpoints are scarce, so it guards a rolling window of the most
+# recent blocks. It needs no ASan and no recompile: it works on the binary you
+# already have.
+
+GUARD = "off"              # "off" | "on"
+_GUARD_MAX = 4             # hardware watchpoints are few; guard the newest few
+_GUARD_WATCHES: Dict[int, "gdb.Breakpoint"] = {}
+GUARD_HIT: Optional[dict] = None   # the access the guard caught, for the report
+
+
+class _GuardWP(gdb.Breakpoint):
+    """Watch an 8-byte window and stop only when the *program* touches it.
+    Accesses from the allocator or libc (free writing its freelist, malloc
+    reusing the chunk, memcpy) pass through, so the stop is a real bug."""
+
+    def __init__(self, addr: int, kind: str, info: dict):
+        # One hardware watchpoint = 8 bytes (aarch64/x86 cannot cover a whole
+        # block in one register, and a software watchpoint would single-step the
+        # whole program). For a freed block that is user+0: its first field, the
+        # freelist/next pointer, a vtable -- what a use-after-free usually
+        # touches. For a live block it is the 8 bytes just past the end, where a
+        # linear overflow lands first.
+        super().__init__(f"*(unsigned long*){addr}",
+                         type=gdb.BP_WATCHPOINT, wp_class=gdb.WP_ACCESS, internal=True)
+        self.silent = True
+        self.guard_addr = addr
+        self.guard_kind = kind    # "uaf" | "overflow"
+        self.guard_info = info
+
+    def stop(self):
+        try:
+            frame = gdb.newest_frame()
+        except gdb.error:
+            return False
+        if is_system_frame(frame) or _is_wrapper(frame):
+            return False
+        global GUARD_HIT
+        GUARD_HIT = {"kind": self.guard_kind, "addr": self.guard_addr, **self.guard_info}
+        _print_guard_hit()
+        return True
+
+
+def _guard_watch(addr: int, kind: str, info: dict) -> None:
+    if not addr or addr in _GUARD_WATCHES or GUARD != "on":
+        return
+    try:
+        _GUARD_WATCHES[addr] = _GuardWP(addr, kind, info)
+    except gdb.error:
+        return
+    while len(_GUARD_WATCHES) > _GUARD_MAX:          # evict the oldest
+        old = next(iter(_GUARD_WATCHES))
+        _guard_unwatch(old)
+
+
+def _guard_unwatch(addr: int) -> None:
+    bp = _GUARD_WATCHES.pop(addr, None)
+    if bp is not None and bp.is_valid():
+        bp.delete()
+
+
+def _guard_on_free(ev) -> None:
+    """A block was freed: watch it for a later read or write (use-after-free)."""
+    if GUARD != "on" or not ev.addr:
+        return
+    hist = TRACKER.history(ev.addr)
+    a = hist[-1] if hist else None
+    size = a.size if a else None
+    _guard_watch(ev.addr, "uaf", {
+        "size": size,
+        "alloc_site": str(a.alloc.frames[0]) if a and a.alloc.frames else None,
+        "free_site": str(ev.frames[0]) if ev.frames else None,
+    })
+
+
+def _guard_on_alloc(addr: int, size: int) -> None:
+    """A block was handed out: stop guarding it as freed, and watch the bytes
+    just past it for a linear overflow."""
+    if GUARD != "on" or not addr:
+        return
+    _guard_unwatch(addr)                 # reused: no longer a freed block
+    if size:
+        _guard_watch(addr + size, "overflow", {
+            "size": size, "base": addr,
+            "alloc_site": None,
+        })
+
+
+def _print_guard_hit() -> None:
+    from whydbg import analysis
+    try:
+        print("\n" + analysis.format_guard(GUARD_HIT))
+    except Exception as e:  # never break the session over the guard report
+        print(f"whydbg guard: {e}")
 
 
 # -------------------------------------------------------------- run control
@@ -1078,6 +1183,46 @@ class WhyTrace(gdb.Command):
         print(_hexify(r) if "--json" in flags else analysis.format_report(r))
 
 
+class WhyGuard(gdb.Command):
+    """why guard [on|off]: catch a use-after-free or heap overflow live, the
+    instant the program touches the wrong memory -- before the crash, or when
+    there would never be one.
+
+    No ASan and no rebuild: it works on the binary you already have. It watches
+    recently-freed blocks (a later read or write = use-after-free) and the bytes
+    just past live blocks (a write there = overflow) with hardware watchpoints,
+    and stops at the bad access, naming the block's allocate and free sites.
+    Turn it on, then `continue`. Hardware watchpoints are few, so it guards a
+    rolling window of the most recent blocks."""
+
+    def __init__(self):
+        super().__init__("why guard", gdb.COMMAND_USER)
+
+    def invoke(self, arg, from_tty):
+        global GUARD
+        a = arg.strip().lower()
+        if a in ("", "status"):
+            extra = f" ({len(_GUARD_WATCHES)} blocks watched)" if GUARD == "on" else ""
+            print(f"whydbg guard: {GUARD}{extra}")
+            return
+        if a == "on":
+            if not is_live():
+                raise gdb.GdbError("whydbg: start the program first (e.g. `break main`, `run`), "
+                                   "then `why guard on`, then `continue`.")
+            track_on()
+            GUARD = "on"
+            print(f"whydbg guard: on -- watching the {_GUARD_MAX} most recent freed blocks "
+                  f"and overflow redzones. `continue` and let it run.")
+            return
+        if a == "off":
+            GUARD = "off"
+            for addr in list(_GUARD_WATCHES):
+                _guard_unwatch(addr)
+            print("whydbg guard: off")
+            return
+        raise gdb.GdbError("usage: why guard [on|off]")
+
+
 class WhyRecord(gdb.Command):
     """why record [on|full|btrace|off|status]: turn on execution history.
 
@@ -1468,6 +1613,7 @@ def register() -> None:
     WhyEvents()
     WhyExplain()
     WhyTrace()
+    WhyGuard()
     WhyRecord()
     WhyRewind()
     WhyWhoWrote()

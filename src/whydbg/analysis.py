@@ -2940,6 +2940,78 @@ def format_report(r: dict, footer: bool = True) -> str:
     return "\n".join(out)
 
 
+def _guard_access_site() -> Optional[dict]:
+    """The nearest program (non-system) frame when the guard caught an access."""
+    try:
+        f = gdb.newest_frame()
+    except gdb.error:
+        return None
+    while f is not None and gp.is_system_frame(f):
+        f = f.older()
+    if f is None:
+        return None
+    sal = f.find_sal()
+    return {"func": f.name(),
+            "file": sal.symtab.filename if sal and sal.symtab else None,
+            "line": sal.line if sal else None,
+            "pc": f.pc()}
+
+
+def format_guard(hit: dict) -> str:
+    """Render what `why guard` caught: a use-after-free or heap overflow at the
+    moment of the bad access, before any crash."""
+    C = gp
+    width = _width()
+    is_uaf = hit.get("kind") == "uaf"
+    title = "USE AFTER FREE" if is_uaf else "HEAP BUFFER OVERFLOW"
+    head = f" \u2716 {title} "
+    tail = " guard \u00b7 caught live, before the crash "
+    dash = "\u2500" * max(2, width - len(head) - len(tail))
+    out = ["",
+           f"{C.RED}{C.BOLD}{head}{C.RESET}{C.DIM}{dash}{C.RESET}{C.RED}{tail}{C.RESET}",
+           ""]
+
+    if is_uaf:
+        sz = hit.get("size")
+        szs = f"{sz}-byte " if sz else ""
+        body = (f"the program just touched 0x{hit['addr']:x}, inside a {szs}block that it "
+                f"had already freed")
+        if hit.get("alloc_site"):
+            body += f"; the block was allocated at {hit['alloc_site']}"
+        if hit.get("free_site"):
+            body += f" and freed at {hit['free_site']}"
+        body += ". This is a use-after-free, caught at the access -- not at a crash that might come later or never."
+    else:
+        base, sz = hit.get("base"), hit.get("size")
+        past = hit["addr"] - base if base is not None else None
+        body = (f"the program just wrote at 0x{hit['addr']:x}, "
+                + (f"{past} bytes " if past is not None else "")
+                + f"past the end of a {sz}-byte block. This is a heap overflow, caught at "
+                f"the write -- before it corrupts the next block and crashes somewhere else.")
+    for line in textwrap.wrap(body, width - 4):
+        out.append(f"   {_highlight(line)}")
+
+    site = _guard_access_site()
+    if site:
+        ctx = _source_context(site)
+        if ctx and site.get("line"):
+            out.append("")
+            out.append(f"   {C.DIM}the access: {_site(site)}{C.RESET}")
+            nw = len(str(ctx[-1][0]))
+            for n, text in ctx:
+                here = n == site["line"]
+                mark = f"{C.RED}\u25b6{C.RESET}" if here else " "
+                num = f"{C.RED}{C.BOLD}{n:>{nw}}{C.RESET}" if here else f"{C.DIM}{n:>{nw}}{C.RESET}"
+                code = f"{C.BOLD}{text.rstrip()}{C.RESET}" if here else f"{C.DIM}{text.rstrip()}{C.RESET}"
+                out.append(f"   {mark} {num} {C.DIM}\u2502{C.RESET} {code[:width + 20]}")
+        else:
+            out.append("")
+            out.append(f"   {C.DIM}the access: {_site(site)}{C.RESET}")
+    out.append("")
+    out.append(f"   {C.DIM}`why` for the full picture, or `continue` to run on.{C.RESET}")
+    return "\n".join(out)
+
+
 # ------------------------------------------------------------ object graph
 
 def _short(v: "gdb.Value", n: int = 60) -> str:
