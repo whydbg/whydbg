@@ -139,6 +139,8 @@ not crash the same way — a race, a timestamp, an address from the environment.
 walks the **same** run backwards to every write that touched the memory the
 crash fell over — newest first.
 
+![why record then why rewind: the free site from one recorded run, no re-run](docs/rewind.gif)
+
 ```
 (gdb) break main
 (gdb) run
