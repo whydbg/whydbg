@@ -97,6 +97,10 @@ output.)
 | Command | What it does | Cost |
 |---|---|---|
 | `why` | The verdict, with the evidence and the crashing line (printed automatically on a crash, and on loading a **core dump**). | Instant: reads the stopped process or core, changes nothing |
+| `why fix` | A candidate source change that would stop this crash, with the real variable names — reviewed, never applied. | Instant |
+| `why is <expr>` | Reverse-executes to the writes that made `<expr>` what it is, newest first. | Needs `why record on` first |
+| `why guard [on\|off]` | Catches a use-after-free or overflow live, at the bad access, before (or without) any crash — ASan-grade, no rebuild. | Watchpoints; turn on, then `run` |
+| `why cheat` | One-screen cheat sheet: the short GDB commands and the `why ...` family. | Instant |
 | `why hints [full\|line\|off]` | How much whydbg prints by itself on a crash: the whole verdict (default), one line, or nothing. | Instant |
 | `why prompt [auto\|on\|off]` | The `why➤` prompt: auto uses it only in plain GDB and leaves pwndbg's or GEF's prompt alone; on forces it; off keeps `(gdb)`. | Instant |
 | `why trace` | Re-runs the program with heap tracking and watchpoints: where the memory was allocated, freed and overwritten, and which line wrote it. | Runs the program again from the start |
@@ -236,6 +240,8 @@ form for a one-letter name like `p`, which GDB would otherwise read as an
 abbreviated subcommand.)
 
 ### Guarded: `why guard` — ASan without a rebuild
+
+![why guard catches a non-crashing use-after-free live, then why fix suggests the patch](docs/guard.gif)
 
 ASan catches a use-after-free or overflow at the access, not at a later crash —
 but it needs you to recompile. `why guard` does the same on the binary you

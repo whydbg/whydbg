@@ -1296,6 +1296,15 @@ class WhyFix(gdb.Command):
     def invoke(self, arg, from_tty):
         from whydbg import analysis, fix
         if not crashed():
+            # The guard may have caught a use-after-free or overflow live, before
+            # any crash -- fix that, not "nothing has crashed".
+            kind = {"uaf": "use-after-free", "overflow": "heap-overflow"}.get(
+                (GUARD_HIT or {}).get("kind"))
+            if kind:
+                r = {"verdict": {"kind": kind}, "crash_site": analysis._guard_access_site() or {},
+                     "crash_line": None, "pointers": [], "stack_arrays": []}
+                print(fix.format_fix(fix.suggest_fix(r)))
+                return
             print(_nothing_crashed_note())
             return
         r = analysis.explain_crash(rerun=False)
