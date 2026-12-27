@@ -348,12 +348,13 @@ MuJS, whose 56,000 heap calls make a traced re-run take minutes):
 | Lua 5.2.2 #1 and 5.4.4 #4, Lua stack overflows | heap overflow past the block from `luaD_reallocstack` |
 | Lua 5.2.3 #3, chunk with too many lines | out of bounds: `luai_ctype_` indexed with `token` = -1431367008, the low half of an address: an uninitialized integer |
 | Lua 5.4.4 #11, corrupted binary file | out of bounds: the loop runs `f->upvalues[i]` for `i` < 1, but `f->sizeupvalues` = 0; the count is never checked against the size |
+| Lua 5.4.3 #11, finalizer with an invalid stack | out of bounds: `p->upvalues[uv]` with `uv` = 0, outside the check `uv < p->sizeupvalues` (= 0) on the same line — an assert the build compiled out |
 | Lua 5.4.3 #9, stack still active when closing a state | type confusion: `ci->func` refers to the C function `luaB_error`, read as a Lua closure |
 
 Of the 16 Lua bugs on [lua.org/bugs](https://www.lua.org/bugs.html) whose example
-crashes a 64-bit build, whydbg names the right kind of bug for 14 and reports only the
-null dereference a bug ends in for 2 (naming the NULL pointer). Every case, including
-the misses, is in the script. The results are the same with the programs built at `-O2`.
+crashes a 64-bit build, whydbg names the right kind of bug for 15 and reports only the
+null dereference a bug ends in for 1 (naming the NULL pointer). Every case, including
+the miss, is in the script. The results are the same with the programs built at `-O2`.
 
 ```
 (gdb) run -s '\' AAAA…

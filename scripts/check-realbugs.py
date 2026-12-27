@@ -105,8 +105,11 @@ CASES = [
             ("5.4.4-11", "corrupted binary file", "out-of-bounds", ["sizeupvalues"], None),
             ("5.2.0-5", "internal values escape through the debug API", "use-after-free", [],
              "names the bad `t` = 0x291 it ends in, not the escaped value"),
-            ("5.4.3-11", "finalizer called with an invalid stack", "use-after-free", [],
-             "names the NULL `p->upvalues` it ends in, not the invalid stack"),
+            # CVE root is a use-after-free, but what the crash shows dynamically is
+            # an out-of-bounds read: `uv < p->sizeupvalues` (= 0) was an assert the
+            # build compiled out, so `p->upvalues[uv]` ran unchecked.
+            ("5.4.3-11", "finalizer called with an invalid stack", "out-of-bounds",
+             ["sizeupvalues"], None),
             ("5.2.3-3", "chunk with too many lines", "out-of-bounds",
              ["luai_ctype_", "token"], None),
             ("5.4.3-9", "Lua stack still active when closing a state", "type-confusion",

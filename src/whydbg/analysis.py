@@ -468,6 +468,24 @@ def _struct_array_oob(r: dict) -> Optional[Tuple[str, List[dict]]]:
     frame.select()
     for m in _ARR_IDX.finditer(line):
         arr_expr, idx_expr = m.group(1).strip(), m.group(2).strip()
+        # signal 0: a bounds check on this very line that the build compiled out
+        # (an assert / check_exp): `idx < LIMIT` is written, yet idx is outside
+        # it, so the access ran unchecked. Works with a NULL array (size 0 too).
+        cb = re.search(re.escape(idx_expr) + r"\s*<(=?)\s*"
+                       r"([A-Za-z_]\w*(?:\s*(?:->|\.)\s*\w+)*)", line)
+        if cb:
+            incl, lim_expr = cb.group(1) == "=", cb.group(2).strip()
+            try:
+                lim = int(gdb.parse_and_eval(lim_expr))
+                iv = int(gdb.parse_and_eval(idx_expr))
+            except (gdb.error, ValueError, TypeError):
+                lim = None
+            if lim is not None and (iv > lim if incl else iv >= lim):
+                text = (f"out of bounds: `{arr_expr}[{idx_expr}]` runs with `{idx_expr}` "
+                        f"= {iv}, outside the check `{idx_expr} <{'=' if incl else ''} "
+                        f"{lim_expr}` (= {lim}) on the same line; that check is an "
+                        f"assert the build compiled out, so nothing stopped the access")
+                return text, []
         mm = re.match(r"(.+?)\s*(->|\.)\s*(\w+)$", arr_expr)
         if not mm:
             continue
