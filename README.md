@@ -55,10 +55,12 @@ output.)
 
 | Command | What it does | Cost |
 |---|---|---|
-| `why` | The verdict, with the evidence and the crashing line (printed automatically on a crash). | Instant: reads the stopped process, changes nothing |
+| `why` | The verdict, with the evidence and the crashing line (printed automatically on a crash, and on loading a **core dump**). | Instant: reads the stopped process or core, changes nothing |
 | `why hints [full\|line\|off]` | How much whydbg prints by itself on a crash: the whole verdict (default), one line, or nothing. | Instant |
 | `why prompt [auto\|on\|off]` | The `why➤` prompt: auto uses it only in plain GDB and leaves pwndbg's or GEF's prompt alone; on forces it; off keeps `(gdb)`. | Instant |
 | `why trace` | Re-runs the program with heap tracking and watchpoints: where the memory was allocated, freed and overwritten, and which line wrote it. | Runs the program again from the start |
+| `why record [on\|btrace\|off]` | Turn on execution history before the crash, so `why rewind` can reverse-execute to the bad write. `full` (default) is software, any architecture; `btrace` is hardware trace (Intel PT, x86). | Software record slows the program; btrace is cheap |
+| `why rewind` | Reverse-executes the **same** recorded run to the writes that corrupted the crashed memory — set-up, the `free()`, the overwrite — newest first. No re-run, so it is exact even on nondeterministic bugs. | Needs `why record on` first |
 | `why tui [--trace]` | Full-screen view: cause chain, heap map over time, events. | Instant, or a re-run with `--trace` |
 | `why report [path] [--trace]` | The same view as a self-contained HTML file to share. | Same |
 | `why heap`, `why chunk <expr>` | Chunks of the main heap with free-bin labels and header checks; which chunk an address is in. | Instant |

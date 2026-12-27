@@ -538,9 +538,27 @@ ASAN_STOP = -1  # STOP_ID of a stop in AddressSanitizer's error hook
 
 
 def crashed() -> bool:
-    """Stopped by a crash signal, or by an AddressSanitizer report."""
-    return LAST_SIGNAL in CRASH_SIGNALS or LAST_SIGNAL == "ASAN"
+    """Stopped by a crash signal, an AddressSanitizer report, or sitting on a
+    core dump that a fatal signal terminated."""
+    if LAST_SIGNAL in CRASH_SIGNALS or LAST_SIGNAL == "ASAN":
+        return True
+    return _core_crashed()
+
+
+def _core_crashed() -> bool:
+    """A loaded core dump whose terminating signal is a crash signal. Cores
+    fire no stop event, so LAST_SIGNAL never gets set for them."""
+    if connection_type() != "core":
+        return False
+    try:
+        from whydbg import analysis
+        return analysis.signal_info().get("name") in CRASH_SIGNALS
+    except Exception:
+        return False
+
+
 LAST_REPORT: Optional[tuple] = None  # (STOP_ID, explain report)
+_CORE_VERDICT_DONE = False  # printed the auto verdict for the loaded core already
 
 
 def _on_stop(event) -> None:
@@ -606,6 +624,7 @@ def _prompt_hook(current):
     """whydbg's `why➤` prompt. Defers to pwndbg/GEF (and any prompt hook that
     was set before us) unless the user forced it on with `why prompt on`."""
     from whydbg import integrations
+    _core_verdict_once()  # a core dump fires no stop event; catch it here (once)
     # auto: stand aside for pwndbg/GEF, or any prompt hook set before us.
     defer = PROMPT == "off" or (PROMPT == "auto" and
                                 (integrations.ACTIVE or _PREV_PROMPT_HOOK is not None))
@@ -1376,6 +1395,30 @@ class WhyPrompt(gdb.Command):
 def _on_new_objfile(_event=None) -> None:
     from whydbg import asan
     asan.arm()
+    # Loading a core dump fires new_objfile, never a stop event, so this is the
+    # one chance to print the verdict automatically for a postmortem core. The
+    # core may not be fully readable mid-load, so defer the check to the prompt.
+    global _CORE_VERDICT_DONE
+    if connection_type() != "core":
+        _CORE_VERDICT_DONE = False  # a fresh program: re-arm for a later core
+        return
+    if _CORE_VERDICT_DONE or _QUIET or HINTS == "off":
+        return
+    try:
+        gdb.post_event(_core_verdict_once)
+    except Exception:
+        pass
+
+
+def _core_verdict_once() -> None:
+    global _CORE_VERDICT_DONE
+    from whydbg import integrations
+    if (_CORE_VERDICT_DONE or _QUIET or HINTS == "off"
+            or integrations.ACTIVE or connection_type() != "core"
+            or not _core_crashed()):
+        return
+    _CORE_VERDICT_DONE = True
+    _print_crash()
 
 
 def register() -> None:
