@@ -15,6 +15,15 @@ whydbg ▸ `why` explains · `why trace` re-runs to find the bad write · `why t
 For developers chasing a segfault, CTF players reading a heap, and security teams
 triaging a crash.
 
+- **Instant.** `why` reads the stopped process and changes nothing. `why trace` re-runs it
+  only when you ask.
+- **Works on what CTFs ship.** Stripped binaries, the challenge's own libc without symbols,
+  glibc 2.23 to 2.39.
+- **Names the primitive.** Tcache poisoning, a cyclic offset in the return address, what
+  the next `malloc` returns, checksec, an exploitability rating.
+- **Inside your setup.** A panel in pwndbg's and GEF's context view, ASan builds, core
+  dumps and attached processes.
+
 **Status: initial model.** Linux, glibc, x86-64 and aarch64, C/C++.
 
 ## Install
@@ -26,8 +35,11 @@ echo "source ~/.whydbg/src/whydbg/gdbinit.py" >> ~/.gdbinit
 ```
 
 Works alongside pwndbg, GEF and peda: source it after them. Needs GDB with Python 3 (any
-distribution GDB) and the libc debug symbols, so whydbg can read `main_arena`; without
-them only tcache bins are labelled.
+distribution GDB). The libc debug symbols help but are not required: without them whydbg
+reads the glibc version from the libc file and finds `main_arena` in its data segment.
+
+With pwndbg or GEF loaded, the verdict shows as a `whydbg` section of the context view on
+every stop (pwndbg: `context-sections` gains `why`; GEF: an external context pane).
 
 ## Use
 
@@ -100,6 +112,72 @@ every heap call with its call site, and puts watchpoints on the corrupted memory
 allocation that owns it. It also proves uninitialized reads: a field nobody wrote after
 `malloc`. The program must behave the same on the second run (same input).
 
+## For CTF players
+
+A typical heap challenge: a note manager whose `delete` keeps the freed pointer.
+`examples/ctf/heapnote.c`, built stripped and run on glibc 2.27 (Ubuntu 18.04's), with
+input that overwrites a freed note's tcache link through `edit`:
+
+```
+(gdb) run < poison.txt
+(gdb) why
+ ✖ MEMORY CORRUPTION ──────────────────────────────────────────────── SIGSEGV · from memory
+   free-list corruption: tcache[0x30]'s head is 0x4141414141414141 "AAAAAAAA", not a heap
+   chunk: the free-list link of a freed chunk was overwritten (a write after free, or an
+   overflow into it), malloc handed that chunk out and took the forged link as the next
+   block (tcache poisoning); malloc crashed following it.
+   Exploitability  EXPLOITABLE  a free list was overwritten: malloc() will return an address of your choice
+   ▸ tcache[0x30] is poisoned: its head is 0x4141414141414141 (unmapped), not a heap
+     chunk; the next malloc(0x19–0x28) returns that address
+   signature a9f98305c3e0 · PIE on · NX on · canary on · RELRO full · glibc 2.27
+
+(gdb) why trace
+ ✖ USE AFTER FREE ──────────────────────────────────────────────────────── SIGSEGV · traced
+   heapnote+0xbf8 (0xaaaaaaaa0bf8) wrote 0x4141414141414141 "AAAAAAAA" into the block at
+   0xaaaaaaad22a0 (allocated at heapnote+0xc8c) after it was freed at heapnote+0xcd8, over
+   its free-list link (tcache poisoning): malloc then handed out the block and took the
+   forged link as the next one; crashed at heapnote+0xc8c
+   How it got here
+   ● allocated  malloc(40) → 0xaaaaaaad22a0     heapnote+0xc8c  0xaaaaaaaa0c8c   #3
+   ● freed      free(0xaaaaaaad22a0)            heapnote+0xcd8  0xaaaaaaaa0cd8   #5
+   ● wrote      "AAAAAAAA" → block+0x0          heapnote+0xbf8  0xaaaaaaaa0bf8
+   ● reused     malloc(40) → 0xaaaaaaad22a0     heapnote+0xc8c  0xaaaaaaaa0c8c   #6
+   ✖ crashed    SIGSEGV                         heapnote+0xc8c  0xaaaaaaaa0c8c
+```
+
+Code without symbols is named `binary+offset`, the offset Ghidra and IDA show for a PIE.
+What whydbg reads without any symbols:
+
+- **glibc 2.23 to 2.39**: tcache (from 2.26, both count layouts), safe-linking (2.32),
+  fastbins and the arena. `main_arena` is found by its shape when libc has no symbols.
+- **Poisoned free lists**: a tcache or fastbin link that is not a heap chunk, a chunk
+  linked twice, the request size that returns the forged address, and which block's
+  overflow wrote the link.
+- **Overwritten return addresses**: a return to non-code is matched against de Bruijn
+  patterns (pwntools `cyclic`, `cyclic -n 8`, Metasploit) to give the offset, and the
+  start of the input run on the stack.
+- **Stack smashing on old glibc**, where the unwinder gives up: the caller is recovered
+  from the stack, along with glibc's abort message (`__abort_msg`).
+- **checksec** from the ELF (PIE, NX, canary, RELRO, FORTIFY) and an exploitability rating:
+  EXPLOITABLE, LIKELY, POSSIBLE or UNLIKELY.
+
+`scripts/check-glibc.sh` builds the examples and the challenge inside Ubuntu 16.04, 18.04,
+20.04 and 22.04 and runs them against those libcs, stripped of symbols.
+
+## For security teams
+
+- **Exploitability and dedup.** Every report carries a rating with the facts behind it
+  (controlled bytes, PC control, a write primitive) and a crash `signature`: a hash of the
+  verdict kind, the cause sites and the top program frames. Two inputs that hit the same
+  bug get the same signature.
+- **ASan builds.** Built with `-fsanitize=address`, the program stops in GDB when ASan
+  reports, and `why` turns the report into a verdict with the variable, the allocation and
+  free sites, and the crashing line, instead of a stack dump to read.
+- **Core dumps.** `gdb ./prog core` then `why`: the heap and the free lists as they were.
+- **Attached processes.** `gdb -p PID`: `why` works on a crash; `why trace` before the crash
+  starts tracking from that point, since a running service cannot be restarted.
+- **Machine-readable.** `why --json` for a pipeline.
+
 ## How it finds the cause
 
 1. **Memory model.** The glibc heap is parsed (chunks, tcache, fastbins, unsorted, small
@@ -163,29 +241,47 @@ $ whydbg ./sudoedit -s '\' AAAA…
 
 ### Accuracy on the examples
 
-`examples/` holds 28 buggy programs (C and C++, threads, a stripped binary, a small
+`examples/` holds 30 buggy programs (C and C++, threads, a stripped binary, a small
 key-value store where the bad write happens hundreds of heap events before the crash).
 Each declares the expected verdict; `scripts/check-examples.py` checks them, and CI runs
 them on x86-64 and aarch64 Linux.
 
 | | Correct verdicts (aarch64 Linux) |
 |---|---|
-| `why` (instant) | 19 exact, 9 "corrupted object" where the freed memory was reused (the most it can say) |
-| `why trace` | 28/28 |
+| `why` (instant) | 30/30 |
+| `why trace` | 30/30 |
+| ASan build, `why` | 30/30 |
+| Stripped (`strip`), `why` | 27/30 |
+| glibc 2.23 / 2.27 / 2.31 / 2.35, stripped libc, `why` | 29/29 (1 skip) / 30 / 30 / 30 |
+| CTF challenge, stripped, each glibc above | `why` and `why trace` both correct |
 
 These are programs written for the test; the real bugs above are the check that matters.
 
+`why trace` puts one breakpoint on each allocator return site instead of a temporary one
+per call: 40,000 heap calls take about 16 seconds, and MuJS bug 5 traces in under two
+minutes.
+
+### Limits
+
+- glibc malloc only: jemalloc, tcmalloc, musl and custom pool allocators are not read.
+- C++: heap verdicts work for `new`/`delete`; STL internals (iterator invalidation,
+  `std::string` SSO buffers) are reported as the underlying memory bug, not by name.
+- Heavily optimized code (-O2 and above) loses variables; verdicts fall back to addresses.
+- `why trace` re-runs the program: a crash that depends on timing or randomness may not
+  happen again. Run `why track on` before `run` to record the first run instead.
+
 ### Core dumps
 
-`gdb ./prog core` then `why` works the same way: it reads the heap through
-glibc's symbols and reports what memory shows (a corrupted header and the block before it,
-or the bad value inside the object a pointer refers to).
+`gdb ./prog core` then `why` works the same way, with or without libc symbols: it reports
+what memory shows (a poisoned free list, a corrupted header and the block before it, or the
+bad value inside the object a pointer refers to), with the exploitability rating.
 
 ## Roadmap
 
-- rr backend for the "why" engine (reverse-continue instead of re-execution).
-- Show the verdict in pwndbg's and GEF's context panes.
-- ASan builds and optimized (-O2) code.
+- rr backend for `why trace` (reverse-continue instead of re-execution), which also
+  removes the nondeterminism limit.
+- jemalloc and musl's mallocng.
+- STL-aware verdicts (iterator invalidation by name).
 
 ## Development
 
@@ -193,6 +289,9 @@ or the bad value inside the object a pointer refers to).
 pytest -q                                      # parser unit tests, no GDB needed
 python3 scripts/check-examples.py              # instant verdicts for examples/
 WHYDBG_MODE=trace python3 scripts/check-examples.py   # traced verdicts
+WHYDBG_ASAN=1 python3 scripts/check-examples.py       # ASan builds
+WHYDBG_STRIP=1 python3 scripts/check-examples.py      # stripped binaries
+scripts/check-glibc.sh                         # glibc 2.23-2.35 and the CTF challenge (Docker)
 python3 scripts/check-realbugs.py              # real CVEs (downloads and builds them)
 ```
 
