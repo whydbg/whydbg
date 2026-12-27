@@ -57,6 +57,7 @@ Run the program in GDB as usual. When it crashes, whydbg prints its verdict.
 | `why graph <expr>` | Objects reachable from a variable, dangling pointers marked. | Instant |
 | `why who-wrote <expr>` | Re-runs and lists every write to an address since it was allocated. | Re-run |
 | `why track on`, `why events` | Record heap calls from the start of the next `run`, and list them. | Slows the program |
+| `why ask [question]` | Hands the crash to Claude Code or Codex, which can run GDB commands in this session. | An agent call |
 | `why hints off` | Do not print the verdict on a crash. | |
 
 Add `--json` to `why`, `why trace`, `why heap`, `why chunk` and `why graph` for scripts.
@@ -113,6 +114,37 @@ object is corrupted, and `why trace` finds out which.
 every heap call with its call site, and puts watchpoints on the corrupted memory from the
 allocation that owns it. It also proves uninitialized reads: a field nobody wrote after
 `malloc`. The program must behave the same on the second run (same input).
+
+## Ask Claude Code or Codex
+
+With `claude` or `codex` installed and logged in, `why ask` hands the crash to the
+agent without leaving GDB. The agent gets whydbg's report and the backtrace. It reads the
+sources in the working directory and runs GDB commands in this live session itself:
+
+```
+(gdb) why ask is this exploitable, and what do I overwrite next?
+whydbg ▸ asking Claude Code · read-only GDB access · Ctrl-C stops
+   ▸ gdb: why heap
+   ▸ gdb: x/8gx 0x5555555592a0
+   ▸ read heapnote.c
+   ...the agent's answer...
+(gdb) why ask and with a 0x40 chunk?          # follows up in the same conversation
+```
+
+- **Read-only by default.** The agent may inspect: `x`, `p`, `info`, `bt`, `why`, and
+  pwndbg's and GEF's commands. While each command runs, GDB's observer settings refuse
+  memory and register writes and calls into the program. `run`, `continue`, `set` and
+  `why trace` are refused.
+- `why ask --write ...` also lets it run, step, set breakpoints and change memory. Shell
+  and Python commands are never passed through.
+- `--agent claude|codex` (or `$WHYDBG_AGENT`) picks the agent; otherwise `claude` is used,
+  then `codex`. `--new` starts a new conversation.
+- What is sent: your question, whydbg's report, the backtrace, and whatever the agent reads
+  through GDB and from the sources. It goes to that agent's provider, under your own login.
+
+How it works: the agent runs as a child process. It reaches GDB through a `gdb-cmd`
+script in a private temporary directory, which drops request files that GDB serves
+while it waits. GDB runs no server and no threads.
 
 ## For CTF players
 

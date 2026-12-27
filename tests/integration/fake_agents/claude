@@ -1,0 +1,24 @@
+#!/usr/bin/env python3
+"""A stand-in for `claude -p --output-format stream-json`: runs a few GDB
+commands through gdb-cmd and reports what came back. No network."""
+import json, os, subprocess, sys
+args = sys.argv[1:]
+prompt = args[args.index("-p") + 1]
+resume = args[args.index("--resume") + 1] if "--resume" in args else None
+allowed = args[args.index("--allowedTools") + 1]
+gdb_cmd = os.environ["WHYDBG_GDB_CMD"]
+def ev(o): print(json.dumps(o), flush=True)
+ev({"type": "system", "subtype": "init", "session_id": "sess-1"})
+def run(c):
+    p = subprocess.run([gdb_cmd, c], capture_output=True, text=True)
+    return p.returncode, p.stdout
+lines = [f"resume={resume}", f"allowed={allowed}",
+         f"has_report={'USE AFTER FREE' in prompt or 'use-after-free' in prompt}",
+         f"followup={'may have moved on' in prompt}"]
+for c in sys.stdin.read().split("\n") if False else os.environ.get("FAKE_CMDS", "").split(";;"):
+    if c:
+        rc, out = run(c)
+        lines.append(f"[{c}] rc={rc} out={out.strip()[:120]!r}")
+ev({"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Read", "input": {"file_path": "examples/uaf.c"}}]}})
+ev({"type": "assistant", "message": {"content": [{"type": "text", "text": "\n".join(lines)}]}})
+ev({"type": "result", "subtype": "success", "is_error": False, "session_id": "sess-1", "result": "ok"})

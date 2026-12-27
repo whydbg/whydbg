@@ -2513,6 +2513,11 @@ def _verdict_from_memory(r: dict, h: heapmod.Heap) -> Optional[dict]:
     return None
 
 
+def _agent_installed() -> bool:
+    import shutil
+    return any(shutil.which(a) for a in ("claude", "codex"))
+
+
 def crash_hint() -> str:
     """Printed when the program crashes: the instant verdict, from the stopped
     process alone (nothing is re-run)."""
@@ -2525,7 +2530,8 @@ def crash_hint() -> str:
     trace = ("`why trace` re-runs to find the bad write" if gp.can_restart()
              else "`why tui` browses it")
     tail = (f"{gp.DIM}whydbg ▸ `why` explains · {trace}"
-            + (" · `why tui` browses it" if gp.can_restart() else "") + gp.RESET)
+            + (" · `why tui` browses it" if gp.can_restart() else "")
+            + (" · `why ask` asks Claude/Codex" if _agent_installed() else "") + gp.RESET)
     if not r or r["verdict"]["kind"] == "unknown":
         return (f"{gp.DIM}whydbg ▸ {name}: no verdict from memory alone; "
                 f"`why trace` re-runs it to find out{gp.RESET}")

@@ -967,6 +967,41 @@ class WhyTrace(gdb.Command):
         print(_hexify(r) if "--json" in flags else analysis.format_report(r))
 
 
+class WhyAsk(gdb.Command):
+    """why ask [--agent claude|codex] [--new] [--write] [question]: ask Claude Code or Codex.
+
+    The agent gets whydbg's report and the backtrace, reads the sources in
+    the working directory, and runs GDB commands in this session itself. It
+    only inspects unless --write is given (then it may run, step and change
+    memory). Ask again to follow up in the same conversation; --new starts
+    over. Picks `claude`, then `codex`, unless --agent or $WHYDBG_AGENT says
+    otherwise. The question and the crash state are sent to that agent's
+    provider."""
+
+    def __init__(self):
+        super().__init__("why ask", gdb.COMMAND_USER)
+
+    def invoke(self, arg, from_tty):
+        from whydbg import agent
+        opts = {"agent": None, "new": False, "write": False}
+        rest = arg.strip()
+        while rest.startswith("--"):
+            word, _, rest = rest.partition(" ")
+            rest = rest.lstrip()
+            if word in ("--new", "--write"):
+                opts[word[2:]] = True
+            elif word.startswith("--agent="):
+                opts["agent"] = word.split("=", 1)[1]
+            elif word == "--agent":
+                opts["agent"], _, rest = rest.partition(" ")
+                rest = rest.lstrip()
+            else:
+                raise gdb.GdbError(f"why ask: unknown option {word}")
+        if opts["agent"] and opts["agent"] not in agent.AGENTS:
+            raise gdb.GdbError(f"why ask: --agent is one of {', '.join(agent.AGENTS)}")
+        agent.ask(rest, **opts)
+
+
 class WhyWhoWrote(gdb.Command):
     """why who-wrote <expr> [--json]: re-run and list every write to an address."""
 
@@ -1107,6 +1142,7 @@ def register() -> None:
     WhyExplain()
     WhyTrace()
     WhyWhoWrote()
+    WhyAsk()
     WhySummary()
     WhyGraph()
     WhyReport()
