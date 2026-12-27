@@ -35,6 +35,9 @@ triaging a crash.
   glibc 2.23 to 2.39.
 - **Names the primitive.** Tcache poisoning, a cyclic offset in the return address, what
   the next `malloc` returns, checksec, an exploitability rating.
+- **Catches it live, suggests the fix.** `why guard` catches a use-after-free or overflow
+  at the access on the unmodified binary — ASan-grade, no rebuild, even when the bug never
+  crashes; `why fix` turns the verdict into a candidate source patch.
 - **Inside your setup.** A panel in pwndbg's and GEF's context view, ASan builds, core
   dumps and attached processes.
 
@@ -48,6 +51,8 @@ whydbg does not replace pwndbg, GEF, ASan or rr — it answers a question they l
 | Runs on the **unmodified** binary | ✅ | ✅ | ❌ recompile | ✅ |
 | Instant, reads the stopped process | ✅ | ✅ | ✅ | needs a recording |
 | Who **freed / overwrote** the memory | `why rewind` / `why trace` | ❌ | ✅ alloc/free stacks | ✅ reverse-exec |
+| Catches a UAF / overflow **live**, before the crash | ✅ `why guard`, no rebuild | ❌ | ✅ if rebuilt with it | ❌ |
+| Suggests a **fix** for the bug | ✅ `why fix` | ❌ | ❌ | ❌ |
 | Root cause with **no re-run** | ✅ `why rewind` | ❌ | — | ✅ (full record first) |
 | **Exploitability** rating | ✅ | partial | ❌ | ❌ |
 | **Core dump** postmortem verdict | ✅ | view only | ❌ | ❌ |
@@ -125,8 +130,11 @@ Add `--json` to `why`, `why trace`, `why heap`, `why chunk` and `why graph` for 
 
 Short aliases for the ones you type most: `wx` explain · `wt` trace · `wr` rewind ·
 `wrec` record · `wh` heap · `wc` chunk · `we` events · `wk` track · `wf` func ·
-`ws` struct · `wa` ask · `wu` tui · `wg` graph. whydbg skips any name already taken,
-so it never clobbers a GDB, pwndbg, GEF or your own command.
+`ws` struct · `wa` ask · `wu` tui · `wg` graph. whydbg also adds one-word names for the
+inspection commands GDB only offers behind `info ` — `regs`, `locals`, `args`, `maps` —
+so `info registers` / `i r` keep working for anyone who prefers them. `why cheat` prints a
+one-screen sheet of all of it. whydbg skips any name already taken, so it never clobbers a
+GDB, pwndbg, GEF or your own command.
 
 ### Instant: `why`
 
@@ -153,8 +161,9 @@ From memory alone it names: use-after-free (a pointer into a chunk that is in a 
 list), heap overflow (a corrupted chunk header and the block before it), double and
 invalid free (and which pointer), null dereference (which expression is NULL, e.g.
 `a->db->conn`), stack overflow past the canary, stack exhaustion (the recursion cycle),
-a function pointer overwritten (also in stripped binaries), out-of-bounds indexes, and a
-function's address used as data (type confusion). When freed memory was already handed
+a function pointer overwritten (also in stripped binaries), out-of-bounds indexes, a
+function's address used as data (type confusion), a failed `assert()`, an integer
+divide-by-zero, and a Rust panic. When freed memory was already handed
 out again, memory alone cannot tell use-after-free from an overflow: `why` says the
 object is corrupted, and `why trace` finds out which.
 
@@ -491,8 +500,9 @@ What whydbg reads without any symbols:
    function pointer overwritten (control-flow hijack, also in stripped binaries),
    uninitialized memory (a field nobody set after malloc, proven by a watched
    re-run), stack exhaustion (with the recursion cycle), type confusion (a function's address
-   read as data), null-deref (naming the NULL expression, e.g. `a->db->conn`), or
-   unknown, with the cause chain in time order.
+   read as data), null-deref (naming the NULL expression, e.g. `a->db->conn`), a failed
+   `assert()` (with the condition), an integer divide-by-zero, a Rust panic (index out of
+   bounds vs a general panic), or unknown, with the cause chain in time order.
 
 ### Real bugs
 
@@ -539,18 +549,18 @@ the miss, is in the script. The results are the same with the programs built at 
 
 ### Accuracy on the examples
 
-`examples/` holds 30 buggy programs (C and C++, threads, a stripped binary, a small
+`examples/` holds 32 buggy programs (C and C++, threads, a stripped binary, a small
 key-value store where the bad write happens hundreds of heap events before the crash).
 Each declares the expected verdict; `scripts/check-examples.py` checks them, and CI runs
 them on x86-64 and aarch64 Linux.
 
 | | Correct verdicts (aarch64 Linux) |
 |---|---|
-| `why` (instant) | 30/30 |
-| `why trace` | 30/30 |
-| ASan build, `why` | 30/30 |
-| Stripped (`strip`), `why` | 27/30 |
-| glibc 2.23 / 2.27 / 2.31 / 2.35, stripped libc, `why` | 29/29 (1 skip) / 30 / 30 / 30 |
+| `why` (instant) | 32/32 |
+| `why trace` | 32/32 |
+| ASan build, `why` | 32/32 |
+| Stripped (`strip`), `why` | 29/32 |
+| glibc 2.23 / 2.27 / 2.31 / 2.35, stripped libc, `why` | same verdicts; `scripts/check-glibc.sh` |
 | CTF challenge, stripped, each glibc above | `why` and `why trace` both correct |
 
 These are programs written for the test; the real bugs above are the check that matters.
@@ -605,8 +615,13 @@ WHYDBG_MODE=trace python3 scripts/check-examples.py   # traced verdicts
 WHYDBG_ASAN=1 python3 scripts/check-examples.py       # ASan builds
 WHYDBG_STRIP=1 python3 scripts/check-examples.py      # stripped binaries
 scripts/check-glibc.sh                         # glibc 2.23-2.35 and the CTF challenge (Docker)
+scripts/check-musl.sh                          # musl libc on Alpine (Docker)
+scripts/check-rust.sh                          # Rust panic verdicts (Docker)
 python3 scripts/check-realbugs.py              # real CVEs (downloads and builds them)
 ```
+
+Integration smoke tests that need GDB live under `tests/integration/` (`guard_smoke.sh`,
+`expr_smoke.sh`, `fix_smoke.sh`).
 
 Each file in `examples/` starts with `// expect: <verdict>` (the `why trace` verdict),
 optionally `// instant: <verdict>` when memory alone says less, and `// cflags: ...`.
