@@ -17,11 +17,13 @@ Type "# a stripped CTF heap challenge on glibc 2.27, no libc symbols" Enter
 Sleep 600ms
 Type "gdb -q ./heapnote" Enter
 Sleep 1.5s
+Type "# just run it. whydbg names the bug on the crash, no command needed." Enter
+Sleep 600ms
 Type "run < poison.txt > /dev/null" Enter
-Sleep 3s
-Type "why" Enter
-Sleep 7s
+Sleep 8s
 Type "shell clear" Enter
 Sleep 300ms
+Type "# why trace re-runs it to find the write that did it" Enter
+Sleep 600ms
 Type "why trace" Enter
 Sleep 12s
