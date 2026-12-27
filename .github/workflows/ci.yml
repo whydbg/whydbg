@@ -51,6 +51,8 @@ jobs:
         run: .venv/bin/python tests/integration/tui_smoke.py
       - name: why ask, against fake agents (no network)
         run: sh tests/integration/ask_smoke.sh
+      - name: why func / struct / export / exploit
+        run: sh tests/integration/funcview_smoke.sh
       - name: HTML report
         run: |
           gdb -q -nx -batch -x src/whydbg/gdbinit.py -ex run \

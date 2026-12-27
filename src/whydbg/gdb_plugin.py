@@ -1002,6 +1002,78 @@ class WhyAsk(gdb.Command):
         agent.ask(rest, **opts)
 
 
+class WhyFunc(gdb.Command):
+    """why func [--trace] [--c] [--json] [function|address]: the function as it ran.
+
+    Each line (or instruction, without source) with the values it produced
+    and what each pointer was: which heap block, from which allocation site,
+    freed or not. Instant: values at the crash. --trace re-runs and records
+    the call that crashed instruction by instruction: how often each line
+    ran, the branches taken, the memory touched. Stripped code is shown as
+    instructions, with function bounds from .eh_frame. --c asks Claude Code
+    or Codex to rewrite it as C from that evidence."""
+
+    def __init__(self):
+        super().__init__("why func", gdb.COMMAND_USER, gdb.COMPLETE_SYMBOL)
+
+    def invoke(self, arg, from_tty):
+        from whydbg import funcview
+        funcview.run(arg)
+
+
+class WhyStruct(gdb.Command):
+    """why struct [--json] <address|pointer>: the layout of a heap object, from memory.
+
+    The blocks from the same allocation site (or of the same size) are taken
+    as one type; each 8-byte slot is classified by what the instances hold:
+    function pointer, pointer to a block of the same type (a list), pointer
+    to a string, integer, text. After `why func --trace`, the instructions
+    that read and wrote each field are listed too. Prints a C declaration;
+    `why export` hands it to IDA, Binary Ninja and Ghidra."""
+
+    def __init__(self):
+        super().__init__("why struct", gdb.COMMAND_USER, gdb.COMPLETE_EXPRESSION)
+
+    def invoke(self, arg, from_tty):
+        from whydbg import structs
+        structs.run(arg)
+
+
+class WhyExport(gdb.Command):
+    """why export ida|binja|ghidra|json [path]: what whydbg learned, as a script for your disassembler.
+
+    The verdict and the cause chain as comments at their instructions, every
+    instruction the recorded call ran highlighted with its hit count and the
+    values it produced (`why func --trace` first), and the struct layouts
+    recovered from the heap (`why struct`) added as types. File addresses:
+    the script rebases itself to wherever the tool loaded the binary."""
+
+    def __init__(self):
+        super().__init__("why export", gdb.COMMAND_USER)
+
+    def invoke(self, arg, from_tty):
+        from whydbg import export
+        export.run(arg)
+
+
+class WhyExploit(gdb.Command):
+    """why exploit [path] [--force] [--c] [--json]: a pwntools exploit draft.
+
+    Turns what whydbg found into a runnable exploit.py skeleton: checksec and
+    what it allows, the offset to the saved return address (from the cyclic
+    pattern), or, for a heap bug, the poisoned free list and the malloc
+    request that returns a chosen address. The gaps are marked TODO. --c asks
+    Claude Code or Codex to finish and test it. A draft, not a finished
+    exploit."""
+
+    def __init__(self):
+        super().__init__("why exploit", gdb.COMMAND_USER)
+
+    def invoke(self, arg, from_tty):
+        from whydbg import pwndraft
+        pwndraft.run(arg)
+
+
 class WhyWhoWrote(gdb.Command):
     """why who-wrote <expr> [--json]: re-run and list every write to an address."""
 
@@ -1143,6 +1215,10 @@ def register() -> None:
     WhyTrace()
     WhyWhoWrote()
     WhyAsk()
+    WhyFunc()
+    WhyStruct()
+    WhyExport()
+    WhyExploit()
     WhySummary()
     WhyGraph()
     WhyReport()
