@@ -15,6 +15,8 @@ whydbg ▸ `why` explains · `why trace` re-runs to find the bad write · `why t
 For developers chasing a segfault, CTF players reading a heap, and security teams
 triaging a crash.
 
+![whydbg in GDB: a stripped CTF heap challenge on glibc 2.27](docs/demo.gif)
+
 - **Instant.** `why` reads the stopped process and changes nothing. `why trace` re-runs it
   only when you ask.
 - **Works on what CTFs ship.** Stripped binaries, the challenge's own libc without symbols,
