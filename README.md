@@ -347,7 +347,8 @@ null dereference a bug ends in for 3 (naming the NULL pointer). Every case, incl
 the misses, is in the script. The results are the same with the programs built at `-O2`.
 
 ```
-$ whydbg ./sudoedit -s '\' AAAA…
+(gdb) run -s '\' AAAA…
+(gdb) why trace
 
  ✖ HEAP BUFFER OVERFLOW ─────────────────────────────────────────── SIGABRT
 
