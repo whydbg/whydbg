@@ -29,9 +29,12 @@ for t in $tags; do
       case $f in *.cpp) cc=g++;; *) cc=gcc;; esac
       $cc -g -O0 -w $fl -o "build/old/$v/$b" "$f" -lpthread
     done
+    gcc -O0 -o "build/old/$v/heapnote" examples/ctf/heapnote.c && strip "build/old/$v/heapnote"
     chmod -R a+rwX build/glibc build/old
     echo "$v"' | tail -1)
   echo "== glibc $v (Ubuntu $t)"
   WHYDBG_GLIBC="build/glibc/$v" WHYDBG_BINDIR="build/old/$v" python3 scripts/check-examples.py || fail=1
+  echo "-- stripped CTF challenge (examples/ctf/heapnote.c)"
+  python3 scripts/check-ctf.py "build/old/$v/heapnote" "build/glibc/$v" || fail=1
 done
 exit $fail

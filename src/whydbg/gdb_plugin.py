@@ -93,7 +93,7 @@ def _read(addr: int, size: int) -> bytes:
     return gdb.selected_inferior().read_memory(addr, size).tobytes()
 
 
-SYSTEM_LIBS = ("libc.", "libc-", "ld-", "libstdc++", "libgcc", "libpthread", "libasan", "libubsan",
+SYSTEM_LIBS = ("libc.", "libc-", "ld-", "ld.so", "libstdc++", "libgcc", "libpthread", "libasan", "libubsan",
                "libhwasan")
 
 
@@ -136,7 +136,8 @@ def _caller_frames(start: "gdb.Frame") -> List[Frame]:
     out: List[Frame] = []
     for f in raw[k:k + MAX_FRAMES]:
         sal = f.find_sal()
-        out.append(Frame(f.pc(), f.name(), sal.symtab.filename if sal.symtab else None,
+        name = f.name() or (pc_label(f.pc()) if not sal.symtab else None)
+        out.append(Frame(f.pc(), name, sal.symtab.filename if sal.symtab else None,
                          sal.line if sal.symtab else None))
     return out
 
@@ -155,9 +156,60 @@ def objfile_name(pc: int) -> Optional[str]:
     return obj.filename
 
 
+_MAPS_CACHE: dict = {}
+
+
+def pc_label(pc: int) -> Optional[str]:
+    """`binary+0x9a4` for code without symbols: the offset from the file's load
+    address, as Ghidra, IDA and objdump show it for a PIE (for a non-PIE
+    binary, the address itself)."""
+    pid = gdb.selected_inferior().pid
+    for attempt in range(2):
+        maps = _MAPS_CACHE.get(pid)
+        if maps is None or attempt:
+            maps = _MAPS_CACHE[pid] = [m for m in mappings() if m[3] and not m[3].startswith("[")]
+        for lo, hi, _perms, path in maps:
+            if lo <= pc < hi:
+                name = os.path.basename(path)
+                if not _is_pie(path):  # fixed addresses: the address is what tools show
+                    return f"{name}@0x{pc:x}"
+                base = min(m[0] for m in maps if m[3] == path)
+                return f"{name}+0x{pc - base:x}"
+    return None
+
+
+_PIE: dict = {}
+
+
+def _is_pie(path: str) -> bool:
+    if path not in _PIE:
+        try:
+            with open(path, "rb") as fh:
+                head = fh.read(18)
+            _PIE[path] = head[:4] == b"\x7fELF" and head[16] == 3  # ET_DYN
+        except OSError:
+            _PIE[path] = True
+    return _PIE[path]
+
+
+def in_main_executable(pc: int) -> bool:
+    prog = gdb.current_progspace().filename
+    if not prog:
+        return False
+    try:
+        obj = gdb.current_progspace().objfile_for_address(pc)
+        if obj is not None:
+            return obj.filename == prog
+    except (AttributeError, gdb.error):
+        pass
+    label = pc_label(pc)
+    return bool(label) and label.startswith(os.path.basename(prog))
+
+
 def _from_loader(frame: "gdb.Frame") -> bool:
     """ld.so has its own minimal malloc before libc is relocated; ignore it."""
-    return os.path.basename(objfile_name(frame.pc()) or "").startswith("ld-")
+    name = os.path.basename(objfile_name(frame.pc()) or "")
+    return name.startswith("ld-") or name.startswith("ld.so")  # ld.so: a CTF's patched loader
 
 
 def _nested() -> bool:
@@ -246,7 +298,11 @@ class _Pending:
     def __init__(self, frame, kind: str, size: int, frames: List[Frame], old: int = 0):
         self.kind, self.size, self.frames, self.old = kind, size, frames, old
         self.thread = _thread_key()
-        self.entry_sp = _sp(frame)
+        # The caller's stack pointer, which the return restores exactly. The
+        # breakpoint's own sp is not it: without symbols GDB may place the
+        # breakpoint after the prologue has pushed a frame.
+        older = frame.older()
+        self.entry_sp = _sp(older) if older is not None else 0
         self.valid = True
 
     def is_valid(self) -> bool:
@@ -271,14 +327,13 @@ class _ReturnSiteBP(gdb.Breakpoint):
     def stop(self):
         thread = _thread_key()
         sp = _sp(gdb.newest_frame())
-        # x86-64: the return popped 8 bytes; aarch64: sp is unchanged
-        mine = [p for p in self.calls if p.thread == thread and p.valid and sp - 8 <= p.entry_sp <= sp]
+        mine = [p for p in self.calls if p.thread == thread and p.valid and p.entry_sp == sp]
         if not mine:
             return False  # a deeper (recursive) call returning here, or a stale entry
         call = mine[-1]
         # calls below this frame that never returned (longjmp) are gone too
         self.calls = [p for p in self.calls if p.valid and p is not call
-                        and not (p.thread == thread and p.entry_sp <= sp)]
+                        and not (p.thread == thread and p.entry_sp < sp)]
         call.valid = False
         calls = [c for c in _INFLIGHT.get(thread, []) if c[0].valid]
         if calls:
@@ -315,6 +370,7 @@ def _await_return(frame, kind: str, size: int, frames: List[Frame], old: int = 0
 
 def _drop_return_sites(_event=None) -> None:
     """Return addresses change when the program is loaded elsewhere."""
+    _MAPS_CACHE.clear()
     for bp in _RETURN_SITES.values():
         if bp.is_valid():
             bp.delete()

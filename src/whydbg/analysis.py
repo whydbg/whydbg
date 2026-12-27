@@ -39,7 +39,8 @@ ARM_REGS = r"\b(x(?:[12]?\d|30))\b"
 
 def frame_of(f: "gdb.Frame") -> Frame:
     sal = f.find_sal()
-    return Frame(f.pc(), f.name(), sal.symtab.filename if sal.symtab else None,
+    name = f.name() or (gp.pc_label(f.pc()) if not sal.symtab else None)
+    return Frame(f.pc(), name, sal.symtab.filename if sal.symtab else None,
                  sal.line if sal.symtab else None)
 
 
@@ -48,7 +49,9 @@ def is_user(f: "gdb.Frame") -> bool:
         return False
     so = gp.objfile_name(f.pc())
     if so is None:
-        return f.name() is not None or f.find_sal().symtab is not None
+        # the main executable: also stripped code, which has neither
+        return (f.name() is not None or f.find_sal().symtab is not None
+                or gp.in_main_executable(f.pc()))
     return True
 
 
@@ -683,10 +686,34 @@ class _WriteWatch(gdb.Breakpoint):
             "pc": frames[0].pc() if frames else None,
             "via": frames[0].name() if frames else None,
             "site": site,
-            "allocator": in_allocator(frames),
+            "allocator": in_allocator(frames) or _allocator_write(frames, self.addr),
         })
         self.prev = new
         return False
+
+
+def _allocator_write(frames: List["gdb.Frame"], addr: int) -> bool:
+    """Without libc symbols the allocator's frames have no names: a write from
+    libc while a malloc call is in flight, or right after free() of the block,
+    is the allocator's own bookkeeping."""
+    if not frames or not gp.is_system_frame(frames[0]):
+        return False
+    # the program's frame called into libc: which function did it call?
+    user = next((f for f in frames[1:] if not gp.is_system_frame(f)), None)
+    if user is None:
+        # the unwinder could not leave libc: right after free() of this block,
+        # it is free()'s own link
+        ev = gp.TRACKER.events[-1] if gp.TRACKER.events else None
+        if ev is not None and ev.kind in ("free", "realloc"):
+            a = next((x for x in reversed(gp.TRACKER.allocations) if x.free is ev), None)
+            return a is not None and a.chunk_contains(addr)
+        return bool(gp._INFLIGHT.get(gp._thread_key()))
+    prev = _insn_before(user.pc())
+    if not prev:
+        return False
+    m = re.search(r"<([\w.]+?)(?:@plt)?(?:\+\d+)?>", prev[1])
+    callee = m.group(1) if m else ""
+    return callee in gp.ALLOC_FUNCS or callee in ("_Znwm", "_ZdlPv", "_ZdlPvm", "_Znam", "_ZdaPv")
 
 
 def _selected_level() -> int:
@@ -1534,7 +1561,7 @@ def explain_crash(rerun: bool = True) -> dict:
         "target": gp.connection_type(),
         "stack_smashed": bool(smash),
     }
-    if user is None and sig.get("signo") == 6 and not smash:
+    if user is None and sig.get("signo") in (6, 7, 11) and not smash:
         ret = smash_caller(callee="@plt")
         if ret is not None:
             site, _arrays = site_at(ret)
@@ -1589,8 +1616,31 @@ def explain_crash(rerun: bool = True) -> dict:
                     link = xp.find_link(gp._read, h, prim["target"])
                     if link:
                         locs.setdefault(link[0], "free-list pointer was overwritten")
+                    elif prim.get("chunk") is None:
+                        # only the head is left: the link was in the chunk malloc
+                        # handed out last from that bin
+                        size = int(prim["list"].split("[")[1].rstrip("]"), 16)
+                        given = [x for x in gp.TRACKER.allocations if x.chunk_size == size]
+                        if given:
+                            locs.setdefault(given[-1].addr, f"free-list link of the last chunk malloc "
+                                                            f"took from {prim['list']}")
         except Exception:
             pass
+        # A bad head in tcache_perthread_struct: malloc copied it there from the
+        # link of the chunk it handed out last from that bin. Watch that link.
+        tc = h.chunks[0] if h.chunks and h.layout.tcache and h.chunks[0].size == h.layout.tcache_chunk_size else None
+        if tc is not None:
+            entries = tc.user + h.layout.tcache_count_size * heapmod.TCACHE_MAX_BINS
+            for addr in [a for a in locs if entries <= a < entries + 8 * heapmod.TCACHE_MAX_BINS]:
+                size = ((addr - entries) // 8 + 2) * 16
+                given = [x for x in gp.TRACKER.allocations if x.chunk_size == size]
+                if given:
+                    del locs[addr]
+                    locs.setdefault(given[-1].addr, f"free-list link of the last chunk malloc took "
+                                                    f"from tcache[0x{size:x}]")
+    # allocator metadata and code pointers first: on AArch64 only one is watched
+    rank = lambda r: 0 if ("free-list" in r or "size field" in r or "function pointer" in r) else 1
+    locs = dict(sorted(locs.items(), key=lambda kv: rank(kv[1])))
     report["suspect_locations"] = [{"addr": a, "reason": r} for a, r in locs.items()]
     report["code_as_data"] = code_as_data(sig, values, user)
     report["return_hijack"] = return_hijack(sig, report) if not report.get("indirect_call") else None
@@ -2027,6 +2077,34 @@ def _verdict(r: dict, h: Optional[heapmod.Heap] = None) -> Tuple[dict, List[dict
         return done("heap-overflow", text, (_alloc_steps([owner]) if owner else []) + [
             s for s in write_steps if s["addr"] == w["addr"]][:2])
 
+    # C3. the program wrote into a block while it was free (seen by the tracker)
+    def while_free(w, a) -> bool:
+        if a.free is None or a.free.seq > w["after_seq"]:
+            return False
+        later = [x for x in gp.TRACKER.chunk_history(w["addr"]) if x.alloc.seq > a.free.seq]
+        return not (later and later[0].alloc.seq <= w["after_seq"])
+
+    for w0 in user_writes:
+        if overflow_from(w0):
+            continue  # an overflow out of the live block before it: rule D/G
+        for a in gp.TRACKER.chunk_history(w0["addr"]):
+            if not while_free(w0, a):
+                continue
+            later = [x for x in gp.TRACKER.chunk_history(w0["addr"]) if x.alloc.seq > a.free.seq]
+            # a byte-by-byte copy hits the watchpoint several times: show the final value
+            w = [x for x in user_writes if x["addr"] == w0["addr"] and while_free(x, a)][-1]
+            link = any("free-list" in x["reason"] and (x["addr"] & ~7) == w["addr"]
+                       for x in r["suspect_locations"])
+            text = (f"use-after-free: {_site(w['site'])} wrote 0x{w['new']:x}{_ascii(w['new'])} into "
+                    f"the block at 0x{a.addr:x} (allocated at {_fsite(a.alloc.frames)}) after it was "
+                    f"freed at {_fsite(a.free.frames)}")
+            if link or (w["addr"] - a.addr) < 16:
+                text += (", over its free-list link (tcache poisoning): malloc then handed out the "
+                         "block and took the forged link as the next one")
+            text += f"; crashed at {_site(r['crash_site'])}" + abort
+            steps = _alloc_steps([a] + later[:1]) + [x for x in write_steps if x["addr"] == w["addr"]]
+            return done("use-after-free", text, steps)
+
     # D. crashed inside malloc/free, or user code wrote a chunk header:
     # corrupted allocator state is the cause, whatever pointer died later
     meta_hit = any(any("overwritten" in x["reason"] and (x["addr"] & ~7) == w["addr"]
@@ -2339,6 +2417,17 @@ def _verdict_from_memory(r: dict, h: heapmod.Heap) -> Optional[dict]:
             continue
         link = xp.find_link(gp._read, h, prim["target"])
         if link is None:
+            if prim.get("chunk") is None:  # the head itself: the link was handed out already
+                t = prim["target"]
+                text = (f"free-list corruption: {prim['list']}'s head is 0x{t:x}{_ascii(t)}, not a heap "
+                        f"chunk: the free-list link of a freed chunk was overwritten (a write after "
+                        f"free, or an overflow into it), malloc handed that chunk out and took the "
+                        f"forged link as the next block (tcache poisoning)")
+                if msg:
+                    text += f"; glibc aborted: \"{msg}\""
+                elif r.get("crashed_in_allocator"):
+                    text += f"; malloc crashed following it"
+                return {"kind": "memory-corruption", "text": text + "." + live_hint}
             continue
         pos, raw = link
         owner = next((c for c in h.chunks if c.contains(pos)), None)
