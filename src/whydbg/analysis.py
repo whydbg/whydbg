@@ -71,6 +71,49 @@ def first_user(frames: List["gdb.Frame"]) -> Optional["gdb.Frame"]:
     return next((f for f in frames if is_user(f)), None)
 
 
+def crash_frame_locals(limit: int = 6):
+    """The arguments and locals of the frame the crash is in, each rendered the
+    way GDB's `print` would -- so a std::string reads as its text and a vector
+    as its elements when the pretty-printers are loaded. Returns (rows, raw_stl)
+    where rows is [(name, typestr, valuestr, is_arg)] and raw_stl is True if a
+    std:: value still printed as its raw _M_ struct (printers are not active).
+    Best-effort and bounded: a value that will not read is skipped."""
+    try:
+        frames = stack(8)
+    except gdb.error:
+        return [], False
+    cf = first_user(frames) or (frames[0] if frames else None)
+    if cf is None:
+        return [], False
+    try:
+        block = cf.block()
+    except (gdb.error, RuntimeError):
+        return [], False
+    rows, raw_stl, seen = [], False, set()
+    while block is not None:
+        for sym in block:
+            if not (sym.is_variable or sym.is_argument) or sym.name in seen:
+                continue
+            seen.add(sym.name)
+            try:
+                s = str(sym.value(cf))
+            except (gdb.error, RuntimeError):
+                continue
+            t = str(sym.type)
+            if "std::" in t and "_M_" in s:
+                raw_stl = True
+            s = " ".join(s.split())            # collapse multiline container dumps
+            if len(s) > 72:
+                s = s[:71] + "\u2026"
+            rows.append((sym.name, t, s, sym.is_argument))
+            if len(rows) >= limit:
+                return rows, raw_stl
+        if block.function is not None:          # stop at the function's own block
+            break
+        block = block.superblock
+    return rows, raw_stl
+
+
 def in_allocator(frames: List["gdb.Frame"]) -> bool:
     for f in frames[:8]:
         name = f.name() or ""
@@ -2856,6 +2899,25 @@ def format_report(r: dict, footer: bool = True) -> str:
             if line and room > 12:
                 text += ": " + (line if len(line) <= room else line[:room - 1] + "…")
             out.append(f"   {C.DIM}{text}{C.RESET}")
+
+    # The locals and arguments where the crash is, rendered as `print` would --
+    # so the user reads t.name = "hello" instead of typing `p` for each one, and
+    # a std::string/vector shows its contents when the printers are loaded.
+    if r.get("mode", "instant") != "asan":
+        try:
+            locals_rows, raw_stl = crash_frame_locals()
+        except Exception:
+            locals_rows, raw_stl = [], False
+        if locals_rows:
+            out.append("")
+            out.append(f"   {C.DIM}at the crash:{C.RESET}")
+            nw = max(len(n) for n, _, _, _ in locals_rows)
+            for name, _t, val, is_arg in locals_rows:
+                tag = f"{C.DIM}arg{C.RESET} " if is_arg else "    "
+                out.append(f"   {tag}{C.BOLD}{name:<{nw}}{C.RESET} = {_highlight(val)}")
+            if raw_stl:
+                out.append(f"   {C.YELLOW}note:{C.RESET} {C.DIM}std:: values show as raw structs; "
+                           f"turn on the pretty-printers with `set auto-load safe-path /`.{C.RESET}")
 
     # Controlled aborts are not memory-safety bugs; an exploitability rating is
     # noise for them.

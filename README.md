@@ -120,7 +120,11 @@ so it never clobbers a GDB, pwndbg, GEF or your own command.
 
 `why` looks only at the stopped process: registers, the faulting instruction, locals
 and struct fields, glibc's chunk headers and free lists. It never re-runs or modifies the
-program, so the addresses you see are the ones pwndbg and your exploit see.
+program, so the addresses you see are the ones pwndbg and your exploit see. It also prints
+the arguments and locals where the crash is — rendered the way `print` would, so a
+`std::string` reads as its text and a vector as its elements — so you rarely reach for `p`.
+A stripped binary still gets a verdict (from registers and memory), with a note on how to
+get file:line and locals back.
 
 ```
 (gdb) why
