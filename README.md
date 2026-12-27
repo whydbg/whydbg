@@ -61,6 +61,8 @@ Run the program in GDB as usual. When it crashes, whydbg prints its verdict.
 | `why struct <expr>` | A heap object's layout, recovered from the running program, as a C declaration. | Instant |
 | `why export ida\|binja\|ghidra\|json [path]` | What whydbg learned, as a script for your disassembler: verdict, cause chain, executed code, struct types. | Instant |
 | `why exploit [path] [--c]` | A pwntools exploit draft from the crash: checksec, the cyclic offset or the poisoned free list, the winning request. | Instant |
+| `why diff [run args]` | Why this input crashed and another did not: where the two runs' control flow and values first differed. | Two re-runs |
+| `why taint <expr>` / `why taint --input [N]` | Follow data: where a value came from, or where an input byte reached. | Instant, or a re-run |
 | `why ask [question]` | Hands the crash to Claude Code or Codex, which can run GDB commands in this session. | An agent call |
 | `why hints off` | Do not print the verdict on a crash. | |
 
@@ -197,6 +199,37 @@ it allows, the cyclic offset to the saved return address, or the poisoned free l
 `malloc` request that returns a chosen address. A starting point with the gaps marked
 `# TODO`, not a finished exploit. `why func --c` and `why exploit --c` hand the draft to
 Claude Code or Codex to finish and test.
+
+**`why diff`** — why one input crashes and another does not. It records the crashing
+function on both runs and compares them: where control flow first split, which lines ran in
+only one run, and the values that differed. The second input is whatever you would type
+after `run` (`why diff < good.txt`).
+
+```
+(gdb) run < crash.txt
+(gdb) why diff < good.txt
+ why diff  main
+ A (this crash): 46 insns, crashed (SIGSEGV)   ·   B (other input): 137 insns, returned
+ ▸ first diverged at diff_demo.c:19: A → line 19, B → line 14
+ ...
+ ≠ 19 │ int sum = head->v + head->next->v;   A×5 B×7  0x…2b0 heap block  vs  0x…3a0 heap block
+   20 │ printf("sum=%d\n", sum);             B only
+```
+
+**`why taint`** — follow data both ways. Backward, `why taint <expr>` tells where a value
+or a piece of memory last came from (the writing instruction, the allocation, whether it is
+attacker-controlled, what it points to) and everywhere the same bytes sit. Forward,
+`why taint --input` maps each register, the program counter and the crash's values back to
+the offset in the input they came from; `why taint --input N` searches memory for the
+input's bytes at offset N and names every place they reached.
+
+```
+(gdb) why taint --input 39
+ why taint --input  75 bytes from stdin (< poison.txt)
+ searching memory for input bytes [39:47] = b'AAAAAAAA'
+   0x…1058  tcache_perthread_struct+0x48      # the input landed in the tcache freelist
+   0x…1287  heap block+0x27 (4096 B)
+```
 
 ## For CTF players
 
@@ -353,8 +386,9 @@ minutes.
 - C++: heap verdicts work for `new`/`delete`; STL internals (iterator invalidation,
   `std::string` SSO buffers) are reported as the underlying memory bug, not by name.
 - Heavily optimized code (-O2 and above) loses variables; verdicts fall back to addresses.
-- `why trace` and `why func --trace` re-run the program: a crash that depends on timing or
-  randomness may not happen again. Run `why track on` before `run` to record the first run.
+- `why trace`, `why func --trace`, `why diff` and backward `why taint` re-run the program: a
+  crash that depends on timing or randomness may not happen again. Run `why track on` before
+  `run` to record the first run.
 - `why struct` and `why export` recover layouts and names from one run; they are the memory's
   evidence, not a guarantee. `why exploit` writes a draft, not a working exploit.
 
