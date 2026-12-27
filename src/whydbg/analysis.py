@@ -2000,6 +2000,8 @@ def exploit_facts(r: dict, h: Optional[heapmod.Heap], user: Optional["gdb.Frame"
     if cs:
         facts["checksec"] = cs
     facts["glibc"] = h.layout.name if h is not None else None
+    if facts["glibc"] is None and gp.libc_flavor() == "musl":
+        facts["glibc"] = "musl"
     return facts
 
 

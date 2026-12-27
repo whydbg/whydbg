@@ -725,6 +725,20 @@ def _libc_path() -> Optional[str]:
     return None
 
 
+def libc_flavor() -> str:
+    """'musl', 'glibc' or '' (unknown). musl ships as ld-musl-<arch>.so.1 or
+    libc.musl-<arch>.so.1; glibc as libc.so.6 / libc-2.NN.so."""
+    names = [os.path.basename(p) for _lo, _hi, _perms, p in mappings() if p]
+    names += [os.path.basename(o.filename or "") for o in gdb.objfiles()]
+    for n in names:
+        if n.startswith("ld-musl-") or n.startswith("libc.musl-"):
+            return "musl"
+    for n in names:
+        if n.startswith("libc.so") or re.fullmatch(r"libc-2\.\d+\.so", n):
+            return "glibc"
+    return ""
+
+
 _LAYOUT_CACHE: Dict[str, heapmod.Layout] = {}
 
 
@@ -817,6 +831,12 @@ def _arena(rng: Optional[tuple] = None, layout: Optional[heapmod.Layout] = None)
 
 
 def current_heap() -> heapmod.Heap:
+    if libc_flavor() == "musl":
+        # musl's allocator (mallocng) is nothing like glibc's; parsing its heap
+        # as glibc yields garbage. Skip it so the allocator-independent verdicts
+        # stand and `why trace` (which hooks malloc/free) still works.
+        raise gdb.GdbError("whydbg: heap introspection is glibc-only; this is "
+                           "musl libc. `why trace` still works.")
     rng = _heap_range()
     if rng is None:
         raise gdb.GdbError("whydbg: no [heap] mapping (process not running, or no malloc yet)")

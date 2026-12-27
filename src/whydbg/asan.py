@@ -55,9 +55,19 @@ class _AsanHook(gdb.Breakpoint):
 
 
 def is_asan() -> bool:
+    # Must stay side-effect-free: this runs from the new_objfile event, which
+    # fires repeatedly as the program starts. Running a CLI command here (e.g.
+    # `info address`) can disturb the inferior's startup on some GDB builds, so
+    # use symbol lookups and parse_and_eval (plain evaluation) only.
     try:
-        return gdb.lookup_global_symbol("__asan_init") is not None or \
-            bool(gdb.execute("info address __asan_init", to_string=True))
+        if gdb.lookup_global_symbol("__asan_init") is not None:
+            return True
+    except gdb.error:
+        pass
+    try:
+        # finds the minimal-symbol __asan_init that lookup_global_symbol misses
+        gdb.parse_and_eval("__asan_init")
+        return True
     except gdb.error:
         return False
 

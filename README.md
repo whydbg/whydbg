@@ -58,6 +58,12 @@ one that works on the crash in front of you, now, and says what the bug is.
 
 **Status: initial model.** Linux, glibc, x86-64 and aarch64, C/C++.
 
+**musl (Alpine):** whydbg loads and names the crash — null dereference, stack
+overflow, a failed `assert()`, stack smashing — and `why trace` still works,
+because it hooks `malloc`/`free` by name, not by allocator layout. The instant
+heap introspection (chunk headers, free lists) is glibc-only; on musl `why`
+says so and points you at `why trace`.
+
 ## Install
 
 ```sh
