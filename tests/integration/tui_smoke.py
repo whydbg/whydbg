@@ -1,12 +1,13 @@
 """Drive `why tui` in a pseudo-terminal and check what is on screen.
 
-Run in the Linux dev container after building build/uaf. Prints the screens
-so they can be inspected.
+Run in the Linux dev container. Builds its own copy of examples/uaf.c
+(build/uaf-tui) and prints the screens so they can be inspected.
 """
 
 import os
 import pty
 import select
+import subprocess
 import sys
 import time
 
@@ -18,6 +19,8 @@ COLS, ROWS = 120, 40
 def main() -> int:
     if len(sys.argv) > 1:
         return explore(sys.argv[1], sys.argv[2:])
+    os.makedirs("build", exist_ok=True)
+    subprocess.run(["gcc", "-g", "-O0", "-o", "build/uaf-tui", "examples/uaf.c"], check=True)
     screen = pyte.Screen(COLS, ROWS)
     stream = pyte.ByteStream(screen)
     pid, fd = pty.fork()
@@ -26,7 +29,7 @@ def main() -> int:
         os.execvp("gdb", ["gdb", "-q", "-nx", "-ex", "set confirm off",
                           "-ex", "set debuginfod enabled off",
                           "-x", "src/whydbg/gdbinit.py", "-ex", "why track on",
-                          "-ex", "run", "-ex", "why tui --trace", "build/uaf"])
+                          "-ex", "run", "-ex", "why tui --trace", "build/uaf-tui"])
     import fcntl, struct, termios
     fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", ROWS, COLS, 0, 0))
 

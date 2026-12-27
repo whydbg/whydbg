@@ -26,6 +26,7 @@ BUILD = os.path.join(ROOT, "build")
 GLIBC = os.environ.get("WHYDBG_GLIBC")
 BINDIR = os.environ.get("WHYDBG_BINDIR")
 STRIP = os.environ.get("WHYDBG_STRIP")  # strip -s the binary first (no symbols, no debug info)
+ASAN = os.environ.get("WHYDBG_ASAN")  # build with -fsanitize=address; `// asan: <kind>` overrides
 
 
 
@@ -43,7 +44,7 @@ def run(src: str) -> dict:
         shutil.copy(os.path.join(BINDIR, os.path.basename(exe)), exe)
     else:
         subprocess.run([cc, "-g", "-O0", "-fno-omit-frame-pointer", "-w", "-o", exe, src,
-                        "-lpthread", *extra], check=True)
+                        "-lpthread", *extra, *(["-fsanitize=address"] if ASAN else [])], check=True)
     if STRIP:
         subprocess.run(["strip", "-s", exe], check=True)
     if GLIBC:
@@ -90,6 +91,9 @@ def main() -> int:
         inst = re.search(r"^//\s*instant:\s*(\S+)", head, re.M)
         if MODE == "explain" and inst:
             want = inst.group(1)
+        asan = re.search(r"^//\s*asan:\s*(\S+)", head, re.M)
+        if ASAN:
+            want = asan.group(1) if asan else m.group(1)
         r = run(src)
         got = (r.get("verdict") or {}).get("kind", "error")
         ok = got == want

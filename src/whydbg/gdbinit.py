@@ -17,3 +17,7 @@ from whydbg import gdb_plugin  # noqa: E402
 
 gdb_plugin.register()
 print(f"whydbg {__version__} loaded: when the program crashes, `why` tells you why")
+
+from whydbg import integrations  # noqa: E402
+
+integrations.setup()  # a panel in pwndbg's or GEF's context, when one is loaded

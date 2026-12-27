@@ -1131,6 +1131,9 @@ def rerun_and_watch(addrs: List[int], start_seq: int, start_func: Optional[str] 
     start_func, for stack memory), then watch addrs until the end."""
     if not gp.tracking():
         raise gdb.GdbError("whydbg: tracking is off; use `why track on` before `run`")
+    if not gp.can_restart():
+        return {"ok": False, "error": "this process cannot be restarted (attached, remote "
+                                      "or a core dump): showing what the memory says now"}
     if start_seq <= 0 and not start_func:
         start_func = "@entry"  # not heap memory: watch it from the first instruction
     addrs = list(dict.fromkeys(a & ~7 for a in addrs))[:MAX_WATCH]
@@ -1485,6 +1488,9 @@ def _stack_exhaustion(sig: dict) -> Optional[dict]:
 
 
 def explain_crash(rerun: bool = True) -> dict:
+    from whydbg import asan
+    if asan.stopped_in_report():
+        return asan_report()
     if not signal_info():
         raise gdb.GdbError("whydbg: the program is not stopped by a signal")
     ex = _stack_exhaustion(signal_info())
@@ -1800,6 +1806,67 @@ def exploit_facts(r: dict, h: Optional[heapmod.Heap], user: Optional["gdb.Frame"
     return facts
 
 
+def asan_report() -> dict:
+    """The report for a stop in AddressSanitizer's error hook: ASan found the
+    bug and knows the alloc and free stacks; nothing needs re-running."""
+    from whydbg import asan
+    frames = stack()
+    user = first_user(frames)
+    def stack_array(addr: int) -> Optional[str]:
+        f = user
+        for _ in range(6):
+            if f is None:
+                break
+            for arr in stack_arrays(f):
+                rel = addr - arr["addr"]
+                if -64 <= rel < arr["size"] + 64:
+                    if rel >= arr["size"]:
+                        pos = "just past the end of" if rel == arr["size"] else f"{rel - arr['size']} bytes past the end of"
+                    elif rel < 0:
+                        pos = f"{-rel} bytes before"
+                    else:
+                        pos = f"{rel} bytes into"
+                    return f"{pos} the local array `{arr['name']}` ({arr['size']} bytes) in {f.name() or '??'}"
+            try:
+                f = f.older()
+            except gdb.error:
+                break
+        return None
+
+    v = asan.report(user, lambda f: frame_of(f).to_dict(), stack_array)
+    site = frame_of(user).to_dict() if user else v.get("site")
+    r = {
+        "signal": {"name": "ASan", "signo": 0}, "pc": int(gdb.parse_and_eval("$pc")) & MASK64,
+        "crash_site": site, "crash_line": source_line(user) if user else None,
+        "backtrace": [frame_of(f).to_dict() for f in frames[:10]], "abort_message": None,
+        "crashed_in_allocator": False, "unfinished_free": None, "bad_values": [],
+        "pointers": [], "int_values": [], "caller_pointers": [], "heap_issues": [],
+        "anomalies": [], "suspect_locations": [], "stack_arrays": [], "rerun": None,
+        "retracked": False, "fault_addr_guess": None, "target": gp.connection_type(),
+        "stack_smashed": False, "indirect_call": None, "return_hijack": None,
+        "asan": v["asan"],
+    }
+    r["verdict"] = {"kind": v["kind"], "text": v["text"]}
+    r["chain"] = v["chain"] + [{"order": 1e18, "kind": "crash", "signal": "ASan", "site": site,
+                                "line": r["crash_line"]}]
+    try:
+        h = gp.current_heap()
+    except gdb.GdbError:
+        h = None
+    facts = exploit_facts(r, h, user)
+    facts["asan"] = True
+    facts["write"] = v["asan"]["write"]
+    facts["rating"], facts["reason"] = xp.rate(v["kind"], facts)
+    if v["asan"]["write"] and v["kind"] in ("use-after-free", "heap-overflow", "out-of-bounds",
+                                            "stack-buffer-overflow"):
+        facts["write"] = True
+        facts["rating"], facts["reason"] = xp.rate(v["kind"], facts)
+        if v["kind"] == "stack-buffer-overflow":
+            facts["rating"], facts["reason"] = "LIKELY", "stack buffer write (ASan stopped it before the canary)"
+    r["exploit"] = facts
+    return r
+
+
 def _fsite(frames) -> str:
     return _site(frames[0].to_dict() if frames else None)
 
@@ -2041,6 +2108,19 @@ def _verdict(r: dict, h: Optional[heapmod.Heap] = None) -> Tuple[dict, List[dict
         elif (r.get("rerun") or {}).get("error"):
             text += f" (could not re-run to find the writer: {r['rerun']['error']})"
         return done("control-flow-hijack", text, steps, slot=slot)
+
+    # G2b. ASan fills new heap blocks with 0xbe: a crash on that pattern read a
+    # field nobody set after malloc
+    fill = next((b for b in r["bad_values"] if b["value"] & 0xFFFFFFFFFFFF == 0xBEBEBEBEBEBE), None)
+    if fill is None and (r["signal"].get("fault_addr") or 0) & 0xFFFFFFFFFFFF == 0xBEBEBEBEBEBE:
+        fill = {"value": r["signal"]["fault_addr"], "source": "fault address"}
+    if fill is not None:
+        held = [p for p in r["pointers"] if p["value"] & 0xFFFFFFFFFFFF == 0xBEBEBEBEBEBE]
+        what = f"`{held[0]['name']}`" if held else f"the {fill['source']}"
+        text = (f"uninitialized memory: {what} is 0x{fill['value']:x}, AddressSanitizer's fill "
+                f"pattern for new heap blocks: it was never set after malloc; crashed at "
+                f"{_site(r['crash_site'])}")
+        return done("uninitialized", text, [])
 
     # G3. a return to a value that is not code: a saved return address was overwritten
     ret = r.get("return_hijack")
@@ -2327,8 +2407,10 @@ def crash_hint() -> str:
         r = explain_crash(rerun=False)
     except Exception:
         r = None
-    tail = (f"{gp.DIM}whydbg ▸ `why` explains · `why trace` re-runs to find the bad write"
-            f" · `why tui` browses it{gp.RESET}")
+    trace = ("`why trace` re-runs to find the bad write" if gp.can_restart()
+             else "`why tui` browses it")
+    tail = (f"{gp.DIM}whydbg ▸ `why` explains · {trace}"
+            + (" · `why tui` browses it" if gp.can_restart() else "") + gp.RESET)
     if not r or r["verdict"]["kind"] == "unknown":
         return (f"{gp.DIM}whydbg ▸ {name}: no verdict from memory alone; "
                 f"`why trace` re-runs it to find out{gp.RESET}")

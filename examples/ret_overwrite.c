@@ -1,4 +1,5 @@
 // expect: control-flow-hijack
+// asan: stack-buffer-overflow
 // cflags: -fno-stack-protector
 /* The classic CTF stack overflow, without a canary: a request is copied into
  * a 32-byte buffer with strcpy. The input here is a `cyclic` pattern (what

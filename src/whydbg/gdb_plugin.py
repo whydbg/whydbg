@@ -93,7 +93,8 @@ def _read(addr: int, size: int) -> bytes:
     return gdb.selected_inferior().read_memory(addr, size).tobytes()
 
 
-SYSTEM_LIBS = ("libc.", "libc-", "ld-", "libstdc++", "libgcc", "libpthread")
+SYSTEM_LIBS = ("libc.", "libc-", "ld-", "libstdc++", "libgcc", "libpthread", "libasan", "libubsan",
+               "libhwasan")
 
 
 def is_system_frame(f: "gdb.Frame") -> bool:
@@ -450,8 +451,14 @@ def _set_param(name: str, value) -> None:
         pass
 
 
+def attached() -> bool:
+    """Was the process attached (`gdb -p`, `attach`)? Never restart those: `run`
+    would kill a server the user is debugging."""
+    return bool(getattr(gdb.selected_inferior(), "was_attached", False))
+
+
 def can_restart() -> bool:
-    return connection_type() in ("native", "")
+    return connection_type() in ("native", "") and not attached()
 
 
 def launch() -> None:
@@ -467,15 +474,25 @@ def launch() -> None:
 
 
 STOP_ID = 0  # bumps on every stop; a cached report is valid while it is unchanged
+ASAN_STOP = -1  # STOP_ID of a stop in AddressSanitizer's error hook
+
+
+def crashed() -> bool:
+    """Stopped by a crash signal, or by an AddressSanitizer report."""
+    return LAST_SIGNAL in CRASH_SIGNALS or LAST_SIGNAL == "ASAN"
 LAST_REPORT: Optional[tuple] = None  # (STOP_ID, explain report)
 
 
 def _on_stop(event) -> None:
     global LAST_SIGNAL, STOP_ID
+    from whydbg import integrations
+    integrations.setup()
     STOP_ID += 1
     LAST_SIGNAL = event.stop_signal if isinstance(event, gdb.SignalEvent) else None
-    if _QUIET or not HINTS or LAST_SIGNAL not in CRASH_SIGNALS:
-        return
+    if ASAN_STOP == STOP_ID:
+        LAST_SIGNAL = "ASAN"
+    if _QUIET or not HINTS or not crashed() or integrations.ACTIVE:
+        return  # pwndbg/GEF show the verdict in their context panel
     _print_hint()
 
 
@@ -874,6 +891,22 @@ class WhyTrace(gdb.Command):
     def invoke(self, arg, from_tty):
         from whydbg import analysis
         flags, _ = _split_flags(arg)
+        if is_live() and not can_restart():
+            why = "attached" if attached() else f"a {connection_type()} target"
+            if not crashed():
+                # Not crashed yet: trace forward from here instead of re-running
+                track_on()
+                print(f"whydbg: this process is {why}, so it is not restarted. Heap tracking "
+                      f"is on from now: `continue`, make it crash, then `why` (blocks "
+                      f"allocated before now have no history).")
+                return
+            r = analysis.explain_crash(rerun=False)
+            print(_hexify(r) if "--json" in flags else analysis.format_report(r))
+            if "--json" not in flags and not TRACKER.events:
+                print(f"   {YELLOW}note:{RESET} this process is {why}: whydbg does not restart it. "
+                      f"To trace, start it again, attach, run `why trace` before it crashes "
+                      f"(tracking then starts at once) and `continue`.")
+            return
         r = analysis.explain_crash(rerun=True)
         print(_hexify(r) if "--json" in flags else analysis.format_report(r))
 
@@ -1002,8 +1035,14 @@ class WhyHints(gdb.Command):
         print(f"whydbg: crash hints {'on' if HINTS else 'off'}")
 
 
+def _on_new_objfile(_event=None) -> None:
+    from whydbg import asan
+    asan.arm()
+
+
 def register() -> None:
     gdb.events.stop.connect(_on_stop)
+    gdb.events.new_objfile.connect(_on_new_objfile)
     WhyCommand()
     WhyTrack()
     WhyHeap()
