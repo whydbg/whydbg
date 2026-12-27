@@ -157,6 +157,8 @@ while it waits. GDB runs no server and no threads.
 A disassembler is static: it shows what a function *could* do. whydbg is inside the
 process, so it shows what it *did* on the way to the crash.
 
+![why func --trace then why struct on a stripped binary](docs/func.gif)
+
 **`why func`** — the crashing function with the runtime values filled in. With source it
 is the source; stripped, it is the disassembly, with function bounds from `.eh_frame` (or,
 where that is missing, from call targets and prologues). `--trace` re-runs and records the
