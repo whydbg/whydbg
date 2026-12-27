@@ -2527,8 +2527,16 @@ def _used_pointers(r: dict, callers: int = 4):
 
 
 def _verdict_from_memory(r: dict, h: heapmod.Heap) -> Optional[dict]:
-    live_hint = (" `why trace` re-runs it to find where it was allocated, freed and overwritten."
-                 if gp.can_restart() and gp.is_live() else "")
+    from whydbg import rewind
+    if rewind.active():
+        live_hint = (" `why rewind` walks the recorded run back to the exact writes "
+                     "that corrupted it -- no re-run.")
+    elif gp.can_restart() and gp.is_live():
+        live_hint = (" `why trace` re-runs it to find where it was allocated, freed and "
+                     "overwritten; for a re-run-free answer, `why record on` then reproduce "
+                     "and `why rewind`.")
+    else:
+        live_hint = ""
     site = _site(r["crash_site"])
     msg = r["abort_message"] or ""
     # Corrupted chunk header: the chunk just before it overflowed.

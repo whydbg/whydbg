@@ -23,7 +23,7 @@ import gdb  # type: ignore
 from whydbg import gdb_plugin as gp
 
 _MAX_WRITES = 16   # per address: a block rarely changes a slot more than this
-_MAX_ADDRS = 3     # distinct suspect addresses to walk
+_MAX_ADDRS = 4     # distinct suspect addresses to walk
 
 # GDB's software `record full` single-steps every instruction, and it can
 # segfault *itself* while stepping through glibc's abort path (the deep
@@ -217,6 +217,53 @@ def _walk_one(addr: int) -> List[dict]:
     return writes
 
 
+_FREE_FRAMES = ("_int_free", "__libc_free", "__GI___libc_free", "cfree")
+_MALLOC_FRAMES = ("_int_malloc", "__libc_malloc", "__GI___libc_malloc")
+
+
+def _abort_info() -> Optional[dict]:
+    """When stopped at a glibc abort guard (malloc_printerr), find the chunk the
+    allocator was handling and the error string -- so rewind can watch that
+    chunk even though no crash signal set the usual suspects. Returns
+    {'user': addr, 'msg': str} or None."""
+    try:
+        f = gdb.newest_frame()
+    except gdb.error:
+        return None
+    msg = None
+    hdr = 2 * (8 if gp.WORD == 8 else 4) if hasattr(gp, "WORD") else 16
+    while f is not None:
+        name = f.name() or ""
+        if name == "malloc_printerr":
+            try:
+                msg = gdb.parse_and_eval("str").string()
+            except (gdb.error, Exception):
+                msg = None
+        if name in _FREE_FRAMES:
+            for var, is_chunk in (("p", True), ("mem", False)):
+                try:
+                    v = int(f.read_var(var))
+                except (ValueError, gdb.error):
+                    continue
+                if v:
+                    # the user line that called this free (the one that aborted)
+                    site = f.older()
+                    while site is not None and gp.is_system_frame(site):
+                        site = site.older()
+                    return {"user": v + hdr if is_chunk else v, "msg": msg,
+                            "site": _loc(site) if site is not None else None}
+        if name in _MALLOC_FRAMES:
+            for var in ("victim", "p"):
+                try:
+                    v = int(f.read_var(var))
+                except (ValueError, gdb.error):
+                    continue
+                if v:
+                    return {"user": v + hdr, "msg": msg}
+        f = f.older()
+    return None
+
+
 def rewind(report: dict) -> dict:
     """From a crash with execution history on, build the write timeline of the
     memory the crash used. `report` is analysis.explain_crash(rerun=False)."""
@@ -231,6 +278,15 @@ def rewind(report: dict) -> dict:
 
     # Addresses the crash fell over, most telling first.
     cands: List[tuple] = []
+    # A glibc abort (double free / corruption) sets no crash suspects: watch the
+    # chunk the allocator choked on. free() writes tcache next (user+0) and key
+    # (user+8), so both frees of a double free land in the timeline.
+    ab = _abort_info()
+    if ab:
+        res["abort_msg"] = ab["msg"]
+        res["abort_site"] = ab.get("site")
+        cands.append((ab["user"] & ~7, "the freed chunk's tcache link"))
+        cands.append(((ab["user"] + 8) & ~7, "the freed chunk's tcache key"))
     for sl in report.get("suspect_locations", []):
         cands.append((sl["addr"] & ~7, sl.get("reason", "")))
     for p in report.get("pointers", []):
@@ -271,6 +327,13 @@ def format_rewind(res: dict) -> str:
     tag = "hardware trace" if res["mode"] == "btrace" else "recorded run"
     out = [f"{C.BOLD}Rewind{C.RESET}  the writes to the crashed memory, from the "
            f"{tag} -- newest first, no re-run"]
+    if res.get("abort_msg"):
+        out.append(f"   {C.DIM}glibc aborted: \"{res['abort_msg']}\"{C.RESET}")
+    st = res.get("abort_site")
+    if st and st.get("file") and st.get("line"):
+        out.append(f"   {C.MAGENTA}freed again{C.RESET}  {st['func']} "
+                   f"({st['file']}:{st['line']}){C.DIM} - the free that aborted; "
+                   f"the earlier free is in the timeline below{C.RESET}")
     for blk in res["addrs"]:
         out.append(f"\n   {C.CYAN}0x{blk['addr']:x}{C.RESET}"
                    + (f"  {C.DIM}({blk['reason']}){C.RESET}" if blk["reason"] else ""))
