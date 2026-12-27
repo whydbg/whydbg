@@ -2934,6 +2934,19 @@ def format_report(r: dict, footer: bool = True) -> str:
     if rr is not None and not rr.get("ok"):
         out.append("")
         out.append(f"   {C.YELLOW}note:{C.RESET} {rr.get('error')}")
+    site = r.get("crash_site") or {}
+    if r.get("signal") and site and not site.get("file") and not site.get("line"):
+        # The crashing binary has no debug info: whydbg still named the bug from
+        # registers and memory, but file:line, the function name and locals are
+        # out of reach. Say so and how to get them, instead of leaving the user
+        # staring at `?? ()`.
+        out.append("")
+        out.append(f"   {C.YELLOW}no debug symbols:{C.RESET} named from registers and memory alone. "
+                   f"For file:line,")
+        out.append(f"   {C.DIM}the function and locals: build with -g, install the binary's debuginfo "
+                   f"package,{C.RESET}")
+        out.append(f"   {C.DIM}or `set debuginfod enabled on`. Remote target: set sysroot and "
+                   f"solib-search-path.{C.RESET}")
     if footer:
         out.append("")
         out.append(f"   {C.DIM}why tui: browse the heap over time  ·  why report out.html: share it{C.RESET}")
