@@ -1454,3 +1454,27 @@ def register() -> None:
         gdb.execute("alias whydbg = why", to_string=True)
     except gdb.error:
         pass
+    _install_aliases()
+
+
+# Two-letter shortcuts for the commands typed most. A name already taken (by
+# GDB, pwndbg, GEF or the user) is left alone, so whydbg never clobbers it.
+_ALIASES = {
+    "wx": "why explain", "wt": "why trace", "wr": "why rewind",
+    "wrec": "why record", "wh": "why heap", "wc": "why chunk",
+    "we": "why events", "wk": "why track", "wf": "why func",
+    "ws": "why struct", "wa": "why ask", "wu": "why tui", "wg": "why graph",
+}
+
+
+def _install_aliases() -> None:
+    for short, full in _ALIASES.items():
+        try:
+            gdb.execute(f"help {short}", to_string=True)
+            continue  # name already exists: do not clobber it
+        except gdb.error:
+            pass
+        try:
+            gdb.execute(f"alias {short} = {full}", to_string=True)
+        except gdb.error:
+            pass

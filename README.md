@@ -78,6 +78,11 @@ output.)
 
 Add `--json` to `why`, `why trace`, `why heap`, `why chunk` and `why graph` for scripts.
 
+Short aliases for the ones you type most: `wx` explain · `wt` trace · `wr` rewind ·
+`wrec` record · `wh` heap · `wc` chunk · `we` events · `wk` track · `wf` func ·
+`ws` struct · `wa` ask · `wu` tui · `wg` graph. whydbg skips any name already taken,
+so it never clobbers a GDB, pwndbg, GEF or your own command.
+
 ### Instant: `why`
 
 `why` looks only at the stopped process: registers, the faulting instruction, locals
