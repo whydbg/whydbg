@@ -19,6 +19,7 @@ import json
 import os
 import re
 import struct
+import sys
 from typing import Dict, List, Optional
 
 import gdb  # type: ignore
@@ -32,6 +33,8 @@ TRACKER = Tracker()
 LAST_SIGNAL: Optional[str] = None
 CRASH_SIGNALS = {"SIGSEGV": 11, "SIGBUS": 7, "SIGABRT": 6, "SIGILL": 4, "SIGFPE": 8}
 HINTS = "full"  # auto verdict on crash: "full" report, one "line", or "off"
+PROMPT = "auto"  # the `why➤` prompt: "auto" (only in plain GDB), "on", or "off"
+_PREV_PROMPT_HOOK = None
 _QUIET = 0
 # When set, the return breakpoint of this allocation seq stops the program
 # (used by the re-execution engine to stop right after an allocation).
@@ -563,6 +566,39 @@ def _print_crash() -> None:
         print("\n" + analysis.format_report(r))
     except Exception as e:  # never break the user's session over the auto verdict
         print(f"whydbg: {e}")
+
+
+# readline counts prompt width, so wrap non-printing bytes in \001..\002
+def _rl(seq: str) -> str:
+    return f"\001{seq}\002" if seq else ""
+
+
+def _arrow() -> str:
+    """`➤` where GDB's host charset can encode it, else a plain `>`.
+
+    GDB writes the prompt in its host-charset, not sys.stdout.encoding; a
+    non-encodable char makes GDB drop the hook and fall back to `(gdb)`."""
+    try:
+        cs = gdb.execute("show host-charset", to_string=True)
+        if "UTF-8" in cs or "utf8" in cs.lower().replace("-", ""):
+            return "\u27a4"
+    except Exception:
+        pass
+    return ">"
+
+
+def _prompt_hook(current):
+    """whydbg's `why➤` prompt. Defers to pwndbg/GEF (and any prompt hook that
+    was set before us) unless the user forced it on with `why prompt on`."""
+    from whydbg import integrations
+    # auto: stand aside for pwndbg/GEF, or any prompt hook set before us.
+    defer = PROMPT == "off" or (PROMPT == "auto" and
+                                (integrations.ACTIVE or _PREV_PROMPT_HOOK is not None))
+    if defer:
+        return _PREV_PROMPT_HOOK(current) if _PREV_PROMPT_HOOK else None
+    red = _rl("\033[1;31m") if (RED or BOLD) else ""
+    rst = _rl("\033[0m") if RESET else ""
+    return f"{red}why{rst}{_arrow()} "
 
 
 # -------------------------------------------------------------- heap access
@@ -1247,14 +1283,35 @@ class WhyHints(gdb.Command):
         print(f"whydbg: auto verdict on crash = {HINTS}")
 
 
+class WhyPrompt(gdb.Command):
+    """why prompt [auto|on|off]: the `why➤` prompt.
+
+    auto (default) uses it only in plain GDB and leaves pwndbg's or GEF's
+    prompt alone; on forces it everywhere; off keeps GDB's `(gdb)`."""
+
+    def __init__(self):
+        super().__init__("why prompt", gdb.COMMAND_USER)
+
+    def invoke(self, arg, from_tty):
+        global PROMPT
+        a = arg.strip().lower()
+        if a not in ("", "auto", "on", "off"):
+            raise gdb.GdbError("usage: why prompt [auto|on|off]")
+        PROMPT = a or "auto"
+        print(f"whydbg: prompt = {PROMPT}")
+
+
 def _on_new_objfile(_event=None) -> None:
     from whydbg import asan
     asan.arm()
 
 
 def register() -> None:
+    global _PREV_PROMPT_HOOK
     gdb.events.stop.connect(_on_stop)
     gdb.events.new_objfile.connect(_on_new_objfile)
+    _PREV_PROMPT_HOOK = gdb.prompt_hook  # chain, so pwndbg/GEF keep their prompt
+    gdb.prompt_hook = _prompt_hook
     WhyCommand()
     WhyTrack()
     WhyHeap()
@@ -1275,6 +1332,7 @@ def register() -> None:
     WhyReport()
     WhyTui()
     WhyHints()
+    WhyPrompt()
     try:  # `whydbg explain` works too
         gdb.execute("alias whydbg = why", to_string=True)
     except gdb.error:

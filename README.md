@@ -18,7 +18,8 @@ triaging a crash.
 ![whydbg in GDB: a stripped CTF heap challenge on glibc 2.27](docs/demo.gif)
 
 - **Automatic.** The moment your program crashes, whydbg names the bug — no command to
-  remember. `why hints line` shrinks it to one line, `why hints off` silences it.
+  remember, from a `why➤` prompt. `why hints line` shrinks it to one line, `why hints off`
+  silences it; `why prompt off` keeps GDB's `(gdb)`.
 - **Instant.** `why` reads the stopped process and changes nothing. `why trace` re-runs it
   only when you ask.
 - **Works on what CTFs ship.** Stripped binaries, the challenge's own libc without symbols,
@@ -56,6 +57,7 @@ output.)
 |---|---|---|
 | `why` | The verdict, with the evidence and the crashing line (printed automatically on a crash). | Instant: reads the stopped process, changes nothing |
 | `why hints [full\|line\|off]` | How much whydbg prints by itself on a crash: the whole verdict (default), one line, or nothing. | Instant |
+| `why prompt [auto\|on\|off]` | The `why➤` prompt: auto uses it only in plain GDB and leaves pwndbg's or GEF's prompt alone; on forces it; off keeps `(gdb)`. | Instant |
 | `why trace` | Re-runs the program with heap tracking and watchpoints: where the memory was allocated, freed and overwritten, and which line wrote it. | Runs the program again from the start |
 | `why tui [--trace]` | Full-screen view: cause chain, heap map over time, events. | Instant, or a re-run with `--trace` |
 | `why report [path] [--trace]` | The same view as a self-contained HTML file to share. | Same |
