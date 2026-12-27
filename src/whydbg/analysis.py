@@ -1577,7 +1577,7 @@ def _exhaustion_report(sig: dict, ex: dict) -> dict:
         "signal": sig, "pc": int(gdb.parse_and_eval("$pc")) & MASK64,
         "crash_site": site, "crash_line": source_line(user) if user else None,
         "backtrace": [frame_of(f).to_dict() for f in stack(10)],
-        "abort_message": None, "assertion": None, "crashed_in_allocator": False, "unfinished_free": None,
+        "abort_message": None, "assertion": None, "threads": None, "crashed_in_allocator": False, "unfinished_free": None,
         "bad_values": [], "pointers": [], "int_values": [], "caller_pointers": [],
         "heap_issues": [], "anomalies": [], "suspect_locations": [], "stack_arrays": [],
         "rerun": None, "retracked": False, "fault_addr_guess": None,
@@ -1684,6 +1684,7 @@ def explain_crash(rerun: bool = True) -> dict:
         "backtrace": [frame_of(f).to_dict() for f in frames[:10]],
         "abort_message": abort_message(frames),
         "assertion": assertion_info(frames),
+        "threads": gp.thread_info(),
         "crashed_in_allocator": crashed_in_alloc,
         "unfinished_free": undone.to_dict() if undone else None,
         "bad_values": [],
@@ -2052,7 +2053,7 @@ def asan_report() -> dict:
         "signal": {"name": "ASan", "signo": 0}, "pc": int(gdb.parse_and_eval("$pc")) & MASK64,
         "crash_site": site, "crash_line": source_line(user) if user else None,
         "backtrace": [frame_of(f).to_dict() for f in frames[:10]], "abort_message": None,
-        "assertion": None,
+        "assertion": None, "threads": None,
         "crashed_in_allocator": False, "unfinished_free": None, "bad_values": [],
         "pointers": [], "int_values": [], "caller_pointers": [], "heap_issues": [],
         "anomalies": [], "suspect_locations": [], "stack_arrays": [], "rerun": None,
@@ -2143,8 +2144,10 @@ def _verdict(r: dict, h: Optional[heapmod.Heap] = None) -> Tuple[dict, List[dict
                 "order": a["seq"], "kind": "free", "seq": a["seq"], "addr": a["addr"],
                 "site": ev.frames[0].to_dict() if ev and ev.frames else None}]
             freed = allocs[0].free if allocs else None
+            ct = (r.get("threads") or {}).get("global_num", 0)
             text = (f"double free: 0x{a['addr']:x} was freed at {_fsite(ev.frames if ev else [])} "
-                    f"but had already been freed at {_fsite(freed.frames if freed else [])}")
+                    f"but had already been freed at {_fsite(freed.frames if freed else [])}"
+                    + tl.race_note([ev, freed], ct))
             return done("double-free", text, steps)
 
     # C1. the bad value was read out of freed memory
@@ -2160,7 +2163,8 @@ def _verdict(r: dict, h: Optional[heapmod.Heap] = None) -> Tuple[dict, List[dict
                     f"{_fsite(a.alloc.frames)} (offset +{loc['addr'] - a.addr}), read after it was "
                     f"freed at {_fsite(a.free.frames)}"
                     + ("; free() had overwritten it with allocator metadata" if meta else "")
-                    + f"; crashed at {_site(r['crash_site'])}")
+                    + f"; crashed at {_site(r['crash_site'])}"
+                    + tl.race_note([a.alloc, a.free], (r.get("threads") or {}).get("global_num", 0)))
             return done("use-after-free", text, _alloc_steps([a]))
 
     # C2. free() of a pointer malloc never returned
@@ -2809,7 +2813,10 @@ def format_report(r: dict, footer: bool = True) -> str:
     out = [""]
     head = f" {'✖' if bad else '?'} {title.upper()} "
     how = {"instant": "from memory", "traced": "traced", "asan": "ASan"}.get(r.get("mode", ""), "")
-    tail = f" {sig} · {how} " if how and how != "ASan" else f" {sig} "
+    thr = r.get("threads") or {}
+    tname = f" {thr['name']}" if thr.get("name") else ""
+    tsuf = f" · thread {thr['num']}/{thr['total']}{tname}" if thr.get("total") else ""
+    tail = (f" {sig} · {how}{tsuf} " if how and how != "ASan" else f" {sig}{tsuf} ")
     out.append(f"{tint}{C.BOLD}{head}{C.RESET}{C.DIM}{'─' * max(2, width - len(head) - len(tail))}{C.RESET}"
                f"{tint}{tail}{C.RESET}")
 

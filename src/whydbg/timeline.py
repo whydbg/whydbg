@@ -241,6 +241,22 @@ KIND_TITLE = {
 }
 
 
+def race_note(events, crash_thread: int = 0) -> str:
+    """When the allocate, free and crash did not all happen on one thread, the
+    bug is a data race: two threads reached the block without synchronizing.
+    `events` are tracker Events (each with a `.thread`); 0 means unknown."""
+    ts = {getattr(e, "thread", 0) for e in events if e is not None}
+    ts.discard(0)
+    if crash_thread:
+        ts.add(crash_thread)
+    ordered = sorted(ts)
+    if len(ordered) >= 2:
+        names = ", ".join(f"#{t}" for t in ordered)
+        return ("; this spans threads " + names + ", so it is a data race -- two "
+                "threads reached the same block without synchronizing")
+    return ""
+
+
 def text_of(v: Optional[int]) -> Optional[str]:
     """The 64-bit value as text when it is mostly printable ("session/"), else None."""
     if v is None:

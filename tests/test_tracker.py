@@ -45,3 +45,12 @@ def test_chunk_contains_covers_header():
     assert not a.chunk_contains(0x1000)  # prev_size: previous block's data
     assert a.chunk_contains(0x1020)      # last 8 user bytes overlap the next prev_size
     assert not a.chunk_contains(0x1028)
+
+
+def test_events_record_thread():
+    t = Tracker()
+    t.on_alloc("malloc", 0x1000, 24, F, thread=1)
+    t.on_free(0x1000, F, thread=2)
+    assert t.events[0].thread == 1
+    assert t.events[1].thread == 2
+    assert t.events[0].to_dict()["thread"] == 1

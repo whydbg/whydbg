@@ -32,6 +32,7 @@ class Event:
     addr: int  # user pointer
     size: Optional[int]  # requested size (None for free)
     frames: List[Frame] = field(default_factory=list)
+    thread: int = 0  # GDB global thread num that made the call (0 = unknown)
 
     @property
     def site(self) -> str:
@@ -43,6 +44,7 @@ class Event:
             "kind": self.kind,
             "addr": self.addr,
             "size": self.size,
+            "thread": self.thread,
             "frames": [f.to_dict() for f in self.frames],
         }
 
@@ -103,8 +105,9 @@ class Tracker:
     def _next_seq(self) -> int:
         return len(self.events) + 1
 
-    def on_alloc(self, kind: str, addr: int, size: int, frames: List[Frame]) -> Event:
-        ev = Event(self._next_seq(), kind, addr, size, frames)
+    def on_alloc(self, kind: str, addr: int, size: int, frames: List[Frame],
+                 thread: int = 0) -> Event:
+        ev = Event(self._next_seq(), kind, addr, size, frames, thread)
         self.events.append(ev)
         if not addr:
             return ev
@@ -117,8 +120,9 @@ class Tracker:
         self._live[addr] = a
         return ev
 
-    def on_free(self, addr: int, frames: List[Frame], kind: str = "free") -> Event:
-        ev = Event(self._next_seq(), kind, addr, None, frames)
+    def on_free(self, addr: int, frames: List[Frame], kind: str = "free",
+                thread: int = 0) -> Event:
+        ev = Event(self._next_seq(), kind, addr, None, frames, thread)
         self.events.append(ev)
         if not addr:
             return ev

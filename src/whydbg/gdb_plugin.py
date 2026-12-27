@@ -286,6 +286,20 @@ def _thread_key() -> int:
     return t.global_num if t is not None else 0
 
 
+def thread_info() -> Optional[dict]:
+    """The crashing thread and how many threads the program has, or None when
+    this is a single-threaded program (or the info is unavailable)."""
+    try:
+        threads = gdb.selected_inferior().threads()
+        cur = gdb.selected_thread()
+    except gdb.error:
+        return None
+    if not threads or cur is None or len(threads) < 2:
+        return None
+    return {"num": cur.num, "global_num": cur.global_num,
+            "name": cur.name or "", "total": len(threads)}
+
+
 def _reset_inflight(_event=None) -> None:
     _INFLIGHT.clear()
     for bp in _RETURN_SITES.values():
@@ -346,11 +360,11 @@ class _ReturnSiteBP(gdb.Breakpoint):
         ret = _retval()
         if call.kind == "realloc":
             if call.old and ret:
-                TRACKER.on_free(call.old, call.frames, kind="realloc")
+                TRACKER.on_free(call.old, call.frames, kind="realloc", thread=call.thread)
             elif call.old and not call.size:  # realloc(p, 0) frees p
-                TRACKER.on_free(call.old, call.frames)
+                TRACKER.on_free(call.old, call.frames, thread=call.thread)
                 return False
-        ev = TRACKER.on_alloc(call.kind, ret, call.size, call.frames)
+        ev = TRACKER.on_alloc(call.kind, ret, call.size, call.frames, thread=call.thread)
         _probe(ev.seq)
         return STOP_AT_SEQ is not None and ev.seq == STOP_AT_SEQ
 
@@ -392,7 +406,7 @@ class _EntryBP(gdb.Breakpoint):
             return False
         frames = _caller_frames(frame)
         if self.kind == "free":
-            ev = TRACKER.on_free(_arg(0), frames)
+            ev = TRACKER.on_free(_arg(0), frames, thread=_thread_key())
             _probe(ev.seq)
             return STOP_AT_SEQ is not None and ev.seq == STOP_AT_SEQ
         if self.kind == "malloc":

@@ -82,3 +82,24 @@ def test_story_merges_bytewise_copy_and_labels_reuse():
     assert tl.story(chain)[3]["new"] == 0x4141414141
     assert tl.value_str(0x2f6e6f6973736573) == '"session/"'
     assert tl.verdict_body({"kind": "use-after-free", "text": "use-after-free: `p` x"}) == "`p` x"
+
+
+class _Ev:
+    def __init__(self, thread):
+        self.thread = thread
+
+
+def test_race_note_fires_across_threads():
+    note = tl.race_note([_Ev(1), _Ev(2)])
+    assert "data race" in note and "#1" in note and "#2" in note
+
+
+def test_race_note_silent_on_one_thread():
+    assert tl.race_note([_Ev(1), _Ev(1)]) == ""
+    assert tl.race_note([_Ev(0), _Ev(0)]) == ""  # unknown threads
+
+
+def test_race_note_counts_crash_thread():
+    # alloc and free on thread 2, but the crash is on thread 1 -> still a race
+    assert "data race" in tl.race_note([_Ev(2), _Ev(2)], crash_thread=1)
+    assert tl.race_note([_Ev(2), _Ev(2)], crash_thread=2) == ""
