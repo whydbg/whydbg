@@ -131,6 +131,43 @@ every heap call with its call site, and puts watchpoints on the corrupted memory
 allocation that owns it. It also proves uninitialized reads: a field nobody wrote after
 `malloc`. The program must behave the same on the second run (same input).
 
+### Rewound: `why record` + `why rewind`
+
+`why trace` re-runs the program, and it has to give up when the second run does
+not crash the same way — a race, a timestamp, an address from the environment.
+`why rewind` never re-runs. Turn on execution history before the crash, and it
+walks the **same** run backwards to every write that touched the memory the
+crash fell over — newest first.
+
+```
+(gdb) break main
+(gdb) run
+(gdb) why record on
+whydbg: recording (full). Let it crash, then `why rewind`.
+(gdb) continue
+...
+Program received signal SIGBUS
+(gdb) why rewind
+Rewind  the writes to the crashed memory, from the recorded run — newest first, no re-run
+
+   0xaaaaaaac12a0  (a pointer the crash used)
+     wrote  write_note (uaf.c:36) via __memcpy_generic  set to 0x4141414141414141
+     wrote  logout (uaf.c:31) via tcache_put            set to 0x41414141414141c1
+     wrote  login (uaf.c:24) via __memcpy_generic       set to 0x6563696c61
+```
+
+Read it bottom-up: the block was set up at `login`, **freed at `logout:31`**
+(glibc's `tcache_put` is the `free()`), then written again at `write_note:36`
+after it was already gone. That is the use-after-free, in the order it
+happened, from one recorded run. Because it is the real run and not a re-run,
+it is exact even when the bug is nondeterministic — the gap `why trace` leaves.
+
+`why record on` uses GDB's software record (every architecture). On x86 with
+Intel PT, `why record btrace` uses hardware trace instead: far cheaper, same
+rewind. Software record single-steps, so it can be slow and, on a glibc abort
+(`free(): double free detected`), GDB's own recorder is fragile — whydbg stops
+at the abort so the history survives and GDB does not.
+
 ## Ask Claude Code or Codex
 
 With `claude` or `codex` installed and logged in, `why ask` hands the crash to the

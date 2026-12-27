@@ -78,16 +78,13 @@ def _arm_guards() -> None:
     _disarm_guards()
     for sym in _ABORT_GUARDS:
         try:
-            bp = gdb.Breakpoint(sym, internal=True)
+            gdb.parse_and_eval(sym)   # resolves? raises (no print) if the symbol is absent
         except gdb.error:
-            continue
-        if bp.pending:   # symbol not in this binary; drop it
-            try:
-                bp.delete()
-            except gdb.error:
-                pass
-            continue
-        _GUARD_BPS.append(bp)
+            continue                  # not in this libc; skip quietly, no stderr warning
+        try:
+            _GUARD_BPS.append(gdb.Breakpoint(sym, internal=True))
+        except gdb.error:
+            pass
 
 
 def _disarm_guards() -> None:
@@ -111,6 +108,36 @@ def _goto_end() -> None:
     """Return the session to the crash (the end of history) after a reverse walk."""
     try:
         gdb.execute("record goto end", to_string=True)
+    except gdb.error:
+        pass
+
+
+def _silence_on() -> None:
+    """Send GDB's own output (watchpoint hits, 'Old/New value', end-of-history
+    notices) to nowhere during the reverse walk -- reverse-continue prints them
+    itself, outside to_string, so they would otherwise flood the screen."""
+    for cmd in ("set logging redirect on", "set logging file /dev/null"):
+        try:
+            gdb.execute(cmd, to_string=True)
+        except gdb.error:
+            pass
+    for en in ("set logging enabled on", "set logging on"):
+        try:
+            gdb.execute(en, to_string=True)
+            return
+        except gdb.error:
+            continue
+
+
+def _silence_off() -> None:
+    for en in ("set logging enabled off", "set logging off"):
+        try:
+            gdb.execute(en, to_string=True)
+            break
+        except gdb.error:
+            continue
+    try:
+        gdb.execute("set logging redirect off", to_string=True)
     except gdb.error:
         pass
 
@@ -161,6 +188,7 @@ def _walk_one(addr: int) -> List[dict]:
                             wp_class=gdb.WP_WRITE, internal=True)
     except gdb.error:
         return writes
+    wp.silent = True  # suppress the per-hit "Old value/New value" announcement
     try:
         last_pc = None
         for _ in range(_MAX_WRITES):
@@ -218,6 +246,7 @@ def rewind(report: dict) -> dict:
         if len(picked) >= _MAX_ADDRS:
             break
 
+    _silence_on()
     try:
         for a, why in picked:
             writes = _walk_one(a)
@@ -226,6 +255,7 @@ def rewind(report: dict) -> dict:
                 res["addrs"].append({"addr": a, "reason": why, "writes": writes})
     finally:
         _goto_end()
+        _silence_off()
 
     res["ok"] = bool(res["addrs"])
     if not res["ok"] and res["error"] is None:
