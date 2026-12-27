@@ -1,0 +1,58 @@
+#!/bin/sh
+# whydbg-core -- name a crash from a core dump (or a quick run), in one line.
+#
+# Post-mortem (the common case, e.g. triaging a crash from CI or production):
+#     whydbg-core ./prog core
+#     whydbg-core ./prog /var/lib/systemd/coredump/core.prog.1234
+#
+# Run until it crashes, then explain (handy in a CI step):
+#     whydbg-core --run ./prog arg1 arg2
+#
+# It is a thin convenience wrapper: it loads the whydbg GDB plugin, runs `why`
+# in batch and exits. Everything it does, you can do by hand --
+#     gdb -q -batch -x <repo>/src/whydbg/gdbinit.py -ex why ./prog core
+# -- this just spares you the path. Exit status is GDB's: non-zero if the
+# target crashed, so a CI step fails loudly.
+set -eu
+
+# Resolve the plugin next to this script, following one level of symlink.
+self=$0
+[ -L "$self" ] && self=$(readlink "$self")
+here=$(CDPATH= cd -- "$(dirname -- "$self")" && pwd)
+plugin="$here/../src/whydbg/gdbinit.py"
+if [ ! -f "$plugin" ]; then
+    echo "whydbg-core: cannot find the plugin at $plugin" >&2
+    exit 2
+fi
+
+GDB=${GDB:-gdb}
+command -v "$GDB" >/dev/null 2>&1 || { echo "whydbg-core: $GDB not found on PATH" >&2; exit 2; }
+
+run=0
+if [ "${1:-}" = "--run" ]; then
+    run=1; shift
+fi
+if [ "$run" -eq 0 ] && [ $# -lt 2 ]; then
+    echo "usage: whydbg-core ./prog core   |   whydbg-core --run ./prog [args...]" >&2
+    exit 2
+fi
+
+if [ "$run" -eq 1 ]; then
+    # -ex run/-ex why are options and run in order; --args must come last, as
+    # everything after it is the inferior's argv.
+    prog=$1; shift
+    if [ $# -gt 0 ]; then
+        exec "$GDB" -q -nx -batch \
+            -ex "set debuginfod enabled off" -ex "set pagination off" -ex "set confirm off" \
+            -x "$plugin" -ex run -ex why --args "$prog" "$@"
+    else
+        exec "$GDB" -q -nx -batch \
+            -ex "set debuginfod enabled off" -ex "set pagination off" -ex "set confirm off" \
+            -x "$plugin" -ex run -ex why "$prog"
+    fi
+else
+    prog=$1; core=$2
+    exec "$GDB" -q -nx -batch \
+        -ex "set debuginfod enabled off" -ex "set pagination off" \
+        -x "$plugin" -ex why "$prog" "$core"
+fi

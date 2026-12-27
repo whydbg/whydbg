@@ -557,11 +557,23 @@ minutes.
 - `why struct` and `why export` recover layouts and names from one run; they are the memory's
   evidence, not a guarantee. `why exploit` writes a draft, not a working exploit.
 
-### Core dumps
+### Core dumps and CI
 
 `gdb ./prog core` then `why` works the same way, with or without libc symbols: it reports
 what memory shows (a poisoned free list, a corrupted header and the block before it, or the
 bad value inside the object a pointer refers to), with the exploitability rating.
+
+For a one-liner — triaging a crash from CI or production — `scripts/whydbg-core` loads the
+plugin, runs `why` in batch and exits with GDB's status (non-zero if it crashed, so a CI
+step fails loudly):
+
+```
+whydbg-core ./prog core          # post-mortem on a core dump
+whydbg-core --run ./prog args    # run it, and explain if it crashes
+```
+
+It is a thin wrapper, not a separate tool: it only spells the GDB command for you —
+`gdb -q -batch -x src/whydbg/gdbinit.py -ex why ./prog core`.
 
 ## Roadmap
 
