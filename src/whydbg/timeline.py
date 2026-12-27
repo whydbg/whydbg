@@ -235,6 +235,8 @@ KIND_TITLE = {
     "type-confusion": "type confusion (code used as data)",
     "uninitialized": "uninitialized memory",
     "stack-exhaustion": "stack exhaustion (runaway recursion)",
+    "assertion-failed": "assertion failed",
+    "divide-by-zero": "divide by zero",
     "unknown": "crash",
 }
 

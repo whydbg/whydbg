@@ -1577,7 +1577,7 @@ def _exhaustion_report(sig: dict, ex: dict) -> dict:
         "signal": sig, "pc": int(gdb.parse_and_eval("$pc")) & MASK64,
         "crash_site": site, "crash_line": source_line(user) if user else None,
         "backtrace": [frame_of(f).to_dict() for f in stack(10)],
-        "abort_message": None, "crashed_in_allocator": False, "unfinished_free": None,
+        "abort_message": None, "assertion": None, "crashed_in_allocator": False, "unfinished_free": None,
         "bad_values": [], "pointers": [], "int_values": [], "caller_pointers": [],
         "heap_issues": [], "anomalies": [], "suspect_locations": [], "stack_arrays": [],
         "rerun": None, "retracked": False, "fault_addr_guess": None,
@@ -1683,6 +1683,7 @@ def explain_crash(rerun: bool = True) -> dict:
         "crash_line": source_line(user) if user else None,
         "backtrace": [frame_of(f).to_dict() for f in frames[:10]],
         "abort_message": abort_message(frames),
+        "assertion": assertion_info(frames),
         "crashed_in_allocator": crashed_in_alloc,
         "unfinished_free": undone.to_dict() if undone else None,
         "bad_values": [],
@@ -2051,6 +2052,7 @@ def asan_report() -> dict:
         "signal": {"name": "ASan", "signo": 0}, "pc": int(gdb.parse_and_eval("$pc")) & MASK64,
         "crash_site": site, "crash_line": source_line(user) if user else None,
         "backtrace": [frame_of(f).to_dict() for f in frames[:10]], "abort_message": None,
+        "assertion": None,
         "crashed_in_allocator": False, "unfinished_free": None, "bad_values": [],
         "pointers": [], "int_values": [], "caller_pointers": [], "heap_issues": [],
         "anomalies": [], "suspect_locations": [], "stack_arrays": [], "rerun": None,
@@ -2111,6 +2113,25 @@ def _verdict(r: dict, h: Optional[heapmod.Heap] = None) -> Tuple[dict, List[dict
             text += f", first at {_site(write_steps[0]['site'])}"
         text += ", over the stack canary; the stack protector aborted on return"
         return done("stack-buffer-overflow", text, write_steps[:1])
+
+    # A2. a failed assertion
+    asrt = r.get("assertion")
+    if asrt and asrt.get("expr"):
+        where = ""
+        if asrt.get("file") and asrt.get("line"):
+            where = f" at {asrt['file']}:{asrt['line']}"
+            if asrt.get("func"):
+                where += f" (in {asrt['func']})"
+        text = (f"assertion failed: `{asrt['expr']}`{where} -- the program called "
+                f"abort() because a condition it relies on did not hold")
+        return done("assertion-failed", text, [])
+
+    # A3. integer divide by zero / INT_MIN / -1 (SIGFPE). Only x86 traps these;
+    # aarch64 returns a result instead, so this never fires there.
+    if r["signal"].get("name") == "SIGFPE":
+        text = (f"arithmetic exception at {_site(r['crash_site'])}: an integer "
+                f"divide or modulo by zero, or INT_MIN / -1 overflow")
+        return done("divide-by-zero", text, [])
 
     # B. double free seen by the tracker
     for a in r["anomalies"]:
@@ -2526,6 +2547,34 @@ def _used_pointers(r: dict, callers: int = 4):
         return
 
 
+def assertion_info(frames: List["gdb.Frame"]) -> Optional[dict]:
+    """A failed assert(): the expression, file, line and function, read from
+    __assert_fail's arguments, or parsed from glibc's abort message."""
+    for f in frames:
+        if (f.name() or "") in ("__assert_fail", "__assert_fail_base",
+                                "__assert", "__assert_perror_fail"):
+            d: dict = {}
+            for key, var in (("expr", "assertion"), ("file", "file"),
+                             ("func", "function")):
+                try:
+                    d[key] = f.read_var(var).string()
+                except Exception:
+                    d[key] = None
+            try:
+                d["line"] = int(f.read_var("line"))
+            except Exception:
+                d["line"] = None
+            if d.get("expr"):
+                return d
+            break
+    msg = abort_message(frames) or ""
+    m = re.search(r"([^:\s]+):(\d+): (\w+): Assertion `(.+)' failed", msg)
+    if m:
+        return {"file": m.group(1), "line": int(m.group(2)),
+                "func": m.group(3), "expr": m.group(4)}
+    return None
+
+
 def _verdict_from_memory(r: dict, h: heapmod.Heap) -> Optional[dict]:
     from whydbg import rewind
     if rewind.active():
@@ -2799,8 +2848,11 @@ def format_report(r: dict, footer: bool = True) -> str:
                 text += ": " + (line if len(line) <= room else line[:room - 1] + "…")
             out.append(f"   {C.DIM}{text}{C.RESET}")
 
+    # Controlled aborts are not memory-safety bugs; an exploitability rating is
+    # noise for them.
+    _NO_EXPLOIT = {"assertion-failed", "stack-exhaustion", "divide-by-zero"}
     ex = r.get("exploit") or {}
-    if ex.get("rating") and bad:
+    if ex.get("rating") and bad and v["kind"] not in _NO_EXPLOIT:
         colors = {"EXPLOITABLE": C.RED + C.BOLD, "LIKELY": C.RED, "POSSIBLE": C.YELLOW}
         out.append("")
         out.append(f"   {C.BOLD}Exploitability{C.RESET}  {colors.get(ex['rating'], C.DIM)}{ex['rating']}{C.RESET}"
