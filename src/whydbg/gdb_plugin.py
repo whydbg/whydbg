@@ -232,68 +232,92 @@ def _thread_key() -> int:
 
 def _reset_inflight(_event=None) -> None:
     _INFLIGHT.clear()
+    for bp in _RETURN_SITES.values():
+        if bp.is_valid():
+            bp.calls = []
 
 
 # ----------------------------------------------------------------- tracking
 
-class _ReturnBP(gdb.FinishBreakpoint):
+class _Pending:
+    """An allocator call that has not returned yet."""
+
     def __init__(self, frame, kind: str, size: int, frames: List[Frame], old: int = 0):
-        super().__init__(frame, internal=True)
-        self.silent = True
         self.kind, self.size, self.frames, self.old = kind, size, frames, old
         self.thread = _thread_key()
-        _INFLIGHT.setdefault(self.thread, []).append((self, _entry_key(frame)))
+        self.entry_sp = _sp(frame)
+        self.valid = True
 
-    def _done(self) -> None:
-        calls = [c for c in _INFLIGHT.get(self.thread, []) if c[0] is not self]
-        if calls:
-            _INFLIGHT[self.thread] = calls
-        else:
-            _INFLIGHT.pop(self.thread, None)
+    def is_valid(self) -> bool:
+        return self.valid
+
+    def delete(self) -> None:
+        self.valid = False
+
+
+class _ReturnSiteBP(gdb.Breakpoint):
+    """One permanent breakpoint per return address of an allocator call.
+
+    A FinishBreakpoint per call costs GDB ~8 ms to create and remove; a
+    breakpoint that stays in place costs ~0.1 ms a hit. Call sites are few,
+    calls are many."""
+
+    def __init__(self, addr: int):
+        super().__init__(f"*{addr:#x}", internal=True)
+        self.silent = True
+        self.calls: List[_Pending] = []
 
     def stop(self):
-        self._done()
+        thread = _thread_key()
+        sp = _sp(gdb.newest_frame())
+        # x86-64: the return popped 8 bytes; aarch64: sp is unchanged
+        mine = [p for p in self.calls if p.thread == thread and p.valid and sp - 8 <= p.entry_sp <= sp]
+        if not mine:
+            return False  # a deeper (recursive) call returning here, or a stale entry
+        call = mine[-1]
+        # calls below this frame that never returned (longjmp) are gone too
+        self.calls = [p for p in self.calls if p.valid and p is not call
+                        and not (p.thread == thread and p.entry_sp <= sp)]
+        call.valid = False
+        calls = [c for c in _INFLIGHT.get(thread, []) if c[0].valid]
+        if calls:
+            _INFLIGHT[thread] = calls
+        else:
+            _INFLIGHT.pop(thread, None)
         ret = _retval()
-        if self.kind == "realloc":
-            if self.old and ret:
-                TRACKER.on_free(self.old, self.frames, kind="realloc")
-            elif self.old and not self.size:  # realloc(p, 0) frees p
-                TRACKER.on_free(self.old, self.frames)
+        if call.kind == "realloc":
+            if call.old and ret:
+                TRACKER.on_free(call.old, call.frames, kind="realloc")
+            elif call.old and not call.size:  # realloc(p, 0) frees p
+                TRACKER.on_free(call.old, call.frames)
                 return False
-        ev = TRACKER.on_alloc(self.kind, ret, self.size, self.frames)
+        ev = TRACKER.on_alloc(call.kind, ret, call.size, call.frames)
         _probe(ev.seq)
         return STOP_AT_SEQ is not None and ev.seq == STOP_AT_SEQ
 
-    def out_of_scope(self):
-        self._done()
+
+_RETURN_SITES: dict = {}
 
 
-class _StopReturnBP(gdb.Breakpoint):
-    """Return breakpoint for the one allocation the re-run must stop after.
+def _await_return(frame, kind: str, size: int, frames: List[Frame], old: int = 0) -> None:
+    older = frame.older()
+    if older is None:
+        return
+    addr = older.pc()
+    bp = _RETURN_SITES.get(addr)
+    if bp is None or not bp.is_valid():
+        bp = _RETURN_SITES[addr] = _ReturnSiteBP(addr)
+    call = _Pending(frame, kind, size, frames, old)
+    bp.calls.append(call)
+    _INFLIGHT.setdefault(call.thread, []).append((call, _entry_key(frame)))
 
-    A FinishBreakpoint that stops makes GDB print "Program stopped."; an
-    ordinary silent breakpoint at the return address does not."""
 
-    def __init__(self, frame, kind: str, size: int, frames: List[Frame], old: int = 0):
-        older = frame.older()
-        super().__init__(f"*{older.pc():#x}", internal=True)
-        self.silent = True
-        self.kind, self.size, self.frames, self.old = kind, size, frames, old
-        self.entry_sp = _sp(frame)
-        self.thread = _thread_key()
-        _INFLIGHT.setdefault(self.thread, []).append((self, _entry_key(frame)))
-
-    def stop(self):
-        if _thread_key() != self.thread or _sp(gdb.newest_frame()) < self.entry_sp:
-            return False  # a deeper (recursive) call returning here
-        _INFLIGHT[self.thread] = [c for c in _INFLIGHT.get(self.thread, []) if c[0] is not self]
-        if not _INFLIGHT[self.thread]:
-            _INFLIGHT.pop(self.thread, None)
-        gdb.post_event(lambda: self.is_valid() and self.delete())
-        return _ReturnBP.stop(self)
-
-    def _done(self) -> None:
-        pass
+def _drop_return_sites(_event=None) -> None:
+    """Return addresses change when the program is loaded elsewhere."""
+    for bp in _RETURN_SITES.values():
+        if bp.is_valid():
+            bp.delete()
+    _RETURN_SITES.clear()
 
 
 class _EntryBP(gdb.Breakpoint):
@@ -317,10 +341,7 @@ class _EntryBP(gdb.Breakpoint):
             size, old = _arg(0) * _arg(1), 0
         else:  # realloc
             old, size = _arg(0), _arg(1)
-        if STOP_AT_SEQ is not None and TRACKER._next_seq() == STOP_AT_SEQ:
-            _StopReturnBP(frame, self.kind, size, frames, old)
-        else:
-            _ReturnBP(frame, self.kind, size, frames, old)
+        _await_return(frame, self.kind, size, frames, old)
         return False
 
 
@@ -337,6 +358,7 @@ def track_on() -> None:
     if _BREAKPOINTS:
         return
     gdb.events.exited.connect(_reset_inflight)
+    gdb.events.exited.connect(_drop_return_sites)
     # Before `run`, libc is not loaded and GDB prints 'Function "calloc" not
     # defined.' for each pending breakpoint. Create them through a nested
     # `python` command so that noise is captured instead of printed.
@@ -351,6 +373,7 @@ def tracking() -> bool:
 def track_off() -> None:
     while _BREAKPOINTS:
         _BREAKPOINTS.pop().delete()
+    _drop_return_sites()
 
 
 # -------------------------------------------------------------- run control
@@ -436,6 +459,7 @@ def launch() -> None:
     hidden (the user saw it on the first run)."""
     tty = gdb.parameter("inferior-tty") or ""
     gdb.execute("set inferior-tty /dev/null", to_string=True)
+    _drop_return_sites()
     try:
         gdb.execute("run", to_string=True)
     finally:
