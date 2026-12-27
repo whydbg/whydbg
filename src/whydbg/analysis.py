@@ -1495,7 +1495,12 @@ def explain_crash(rerun: bool = True) -> dict:
         raise gdb.GdbError("whydbg: the program is not stopped by a signal")
     ex = _stack_exhaustion(signal_info())
     if ex is not None:
-        return _exhaustion_report(signal_info(), ex)
+        r = _exhaustion_report(signal_info(), ex)
+        level, why = xp.rate("stack-exhaustion", {})
+        r["exploit"] = {"rating": level, "reason": why, "lines": []}
+        r["mode"] = "instant"
+        r["signature"] = signature(r)
+        return r
     retracked = ensure_tracked() if rerun else False
     sig = signal_info()
     if not sig:
@@ -1618,6 +1623,8 @@ def explain_crash(rerun: bool = True) -> dict:
         report["exploit"] = exploit_facts(report, h, user)
     except Exception as e:  # never lose the verdict over the extras
         report["exploit"] = {"error": str(e)}
+    report["mode"] = "traced" if gp.TRACKER.events else "instant"
+    report["signature"] = signature(report)
     if rerun:  # the crash hint's quick look (no re-run) is not worth reusing
         gp.LAST_REPORT = (gp.STOP_ID, report)
     return report
@@ -1806,6 +1813,23 @@ def exploit_facts(r: dict, h: Optional[heapmod.Heap], user: Optional["gdb.Frame"
     return facts
 
 
+def signature(r: dict) -> str:
+    """A short id that is the same for crashes with the same cause: the bug
+    kind and the program's own frames (crash site, and where the memory was
+    allocated and freed when that is known), without addresses or line
+    numbers' columns. For grouping a fuzzer's crashes."""
+    import hashlib
+    parts = [r["verdict"]["kind"]]
+    for st in r.get("chain") or []:
+        site = st.get("site") or {}
+        if st["kind"] in ("malloc", "calloc", "realloc", "free", "crash", "write") and site.get("func"):
+            parts.append(f"{st['kind']}:{site.get('func')}:{os.path.basename(site.get('file') or '')}")
+    funcs = [f.get("func") for f in r.get("backtrace") or [] if f.get("func") and f.get("file")
+             and not str(f.get("file")).startswith(("/usr", ".."))][:3]
+    parts += funcs
+    return hashlib.sha1("|".join(dict.fromkeys(parts)).encode()).hexdigest()[:12]
+
+
 def asan_report() -> dict:
     """The report for a stop in AddressSanitizer's error hook: ASan found the
     bug and knows the alloc and free stacks; nothing needs re-running."""
@@ -1864,6 +1888,8 @@ def asan_report() -> dict:
         if v["kind"] == "stack-buffer-overflow":
             facts["rating"], facts["reason"] = "LIKELY", "stack buffer write (ASan stopped it before the canary)"
     r["exploit"] = facts
+    r["mode"] = "asan"
+    r["signature"] = signature(r)
     return r
 
 
@@ -2484,7 +2510,8 @@ def format_report(r: dict, footer: bool = True) -> str:
 
     out = [""]
     head = f" {'✖' if bad else '?'} {title.upper()} "
-    tail = f" {sig} "
+    how = {"instant": "from memory", "traced": "traced", "asan": "ASan"}.get(r.get("mode", ""), "")
+    tail = f" {sig} · {how} " if how and how != "ASan" else f" {sig} "
     out.append(f"{tint}{C.BOLD}{head}{C.RESET}{C.DIM}{'─' * max(2, width - len(head) - len(tail))}{C.RESET}"
                f"{tint}{tail}{C.RESET}")
 
@@ -2534,6 +2561,8 @@ def format_report(r: dict, footer: bool = True) -> str:
             for k, part in enumerate(wrapped):
                 out.append(f"   {'▸' if k == 0 else ' '} {_highlight(part)}")
         tags = []
+        if r.get("signature"):
+            tags.append(f"signature {r['signature']}")
         if ex.get("checksec"):
             tags.append(xp.checksec_text(ex["checksec"]))
         if ex.get("glibc"):

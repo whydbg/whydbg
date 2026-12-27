@@ -37,6 +37,10 @@ jobs:
         run: .venv/bin/python scripts/check-examples.py
       - name: Traced verdicts (`why trace`)
         run: WHYDBG_MODE=trace .venv/bin/python scripts/check-examples.py
+      - name: AddressSanitizer builds
+        run: WHYDBG_ASAN=1 .venv/bin/python scripts/check-examples.py
+      - name: Stripped binaries (report only)
+        run: WHYDBG_STRIP=1 .venv/bin/python scripts/check-examples.py || true
       - name: Loads in plain GDB from ~/.gdbinit
         run: |
           gcc -g -O0 -fno-omit-frame-pointer -o build/uaf examples/uaf.c
@@ -55,6 +59,20 @@ jobs:
         with:
           name: reports-${{ matrix.runner }}
           path: build/*.html
+
+  glibc:
+    # CTF challenges ship old libcs without debug symbols: glibc 2.23, 2.27, 2.31, 2.35
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gdb gcc patchelf
+      - run: scripts/check-glibc.sh
 
   realbugs:
     # Vulnerable releases (sudo, bash, jq, MuJS, Lua) and their public proofs of concept, at -O0 and -O2.

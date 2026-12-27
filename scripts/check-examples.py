@@ -94,6 +94,15 @@ def main() -> int:
         asan = re.search(r"^//\s*asan:\s*(\S+)", head, re.M)
         if ASAN:
             want = asan.group(1) if asan else m.group(1)
+        # `// glibc-2.23: <kind>` (or `skip`): what an old glibc release does differently
+        if GLIBC:
+            ver = os.path.basename(os.path.normpath(GLIBC))
+            g = re.search(rf"^//\s*glibc-{re.escape(ver)}:\s*(\S+)", head, re.M)
+            if g and g.group(1) == "skip":
+                print(f"skip  {os.path.basename(src):<20} (glibc {ver})")
+                continue
+            if g:
+                want = g.group(1)
         r = run(src)
         got = (r.get("verdict") or {}).get("kind", "error")
         ok = got == want

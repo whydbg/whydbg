@@ -1,4 +1,6 @@
 // expect: use-after-free
+// glibc-2.23: skip          (the fastbin keeps n->next intact: no crash)
+// glibc-2.27: double-free   (the unwinder cannot leave free(): the pointer is unknown)
 // Freeing a linked list reads n->next after free(n).
 #include <stdio.h>
 #include <stdlib.h>
