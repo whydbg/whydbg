@@ -1,6 +1,15 @@
+```text
+           __              ____
+ _      __/ /_  __  ______/ / /_  ____ _
+| | /| / / __ \/ / / / __  / __ \/ __ `/
+| |/ |/ / / / / /_/ / /_/ / /_/ / /_/ /
+|__/|__/_/ /_/\__, /\__,_/_.___/\__, /
+             /____/            /____/
+```
+
 # whydbg
 
-> Ask your debugger why.
+> **Ask your debugger why.**
 
 A GDB plugin that tells you **why** a C/C++ program crashed, not only where. Load it next
 to pwndbg or GEF (the `why` prefix does not clash): they show you the state, whydbg reads
@@ -28,6 +37,24 @@ triaging a crash.
   the next `malloc` returns, checksec, an exploitability rating.
 - **Inside your setup.** A panel in pwndbg's and GEF's context view, ASan builds, core
   dumps and attached processes.
+
+### How it compares
+
+whydbg does not replace pwndbg, GEF, ASan or rr — it answers a question they leave to you.
+
+| | whydbg | pwndbg / GEF | ASan | rr |
+|---|:---:|:---:|:---:|:---:|
+| Names the **bug class** on the crash | ✅ | ❌ shows state | ✅ if rebuilt with it | ❌ |
+| Runs on the **unmodified** binary | ✅ | ✅ | ❌ recompile | ✅ |
+| Instant, reads the stopped process | ✅ | ✅ | ✅ | needs a recording |
+| Who **freed / overwrote** the memory | `why rewind` / `why trace` | ❌ | ✅ alloc/free stacks | ✅ reverse-exec |
+| Root cause with **no re-run** | ✅ `why rewind` | ❌ | — | ✅ (full record first) |
+| **Exploitability** rating | ✅ | partial | ❌ | ❌ |
+| **Core dump** postmortem verdict | ✅ | view only | ❌ | ❌ |
+| Drops into **your** GDB | ✅ add-on | is the setup | a compiler flag | a separate tool |
+
+ASan is stronger when you can rebuild; rr is stronger for deep time-travel. whydbg is the
+one that works on the crash in front of you, now, and says what the bug is.
 
 **Status: initial model.** Linux, glibc, x86-64 and aarch64, C/C++.
 
