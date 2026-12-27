@@ -53,6 +53,8 @@ jobs:
         run: sh tests/integration/ask_smoke.sh
       - name: why func / struct / export / exploit
         run: sh tests/integration/funcview_smoke.sh
+      - name: why diff / taint
+        run: sh tests/integration/diff_smoke.sh
       - name: HTML report
         run: |
           gdb -q -nx -batch -x src/whydbg/gdbinit.py -ex run \

@@ -517,14 +517,15 @@ def can_restart() -> bool:
     return connection_type() in ("native", "") and not attached()
 
 
-def launch() -> None:
+def launch(run_args: Optional[str] = None) -> None:
     """Re-run the program from the beginning until it stops; its output is
-    hidden (the user saw it on the first run)."""
+    hidden (the user saw it on the first run). run_args, when given, is
+    appended to `run` (arguments and `< file` redirection), for `why diff`."""
     tty = gdb.parameter("inferior-tty") or ""
     gdb.execute("set inferior-tty /dev/null", to_string=True)
     _drop_return_sites()
     try:
-        gdb.execute("run", to_string=True)
+        gdb.execute(f"run {run_args}" if run_args else "run", to_string=True)
     finally:
         gdb.execute(f"set inferior-tty {tty}" if tty else "set inferior-tty", to_string=True)
 
@@ -1056,6 +1057,22 @@ class WhyExport(gdb.Command):
         export.run(arg)
 
 
+class WhyDiff(gdb.Command):
+    """why diff [run arguments]: why this input crashed and another did not.
+
+    Records the crashing function on two runs - this crash, and the program
+    re-run with the arguments and `< file` redirection given after `why diff`
+    - and compares them: where control flow first split, which lines ran in
+    only one run, and the values that differed. Re-runs the program."""
+
+    def __init__(self):
+        super().__init__("why diff", gdb.COMMAND_USER)
+
+    def invoke(self, arg, from_tty):
+        from whydbg import diffview
+        diffview.run(arg)
+
+
 class WhyExploit(gdb.Command):
     """why exploit [path] [--force] [--c] [--json]: a pwntools exploit draft.
 
@@ -1072,6 +1089,24 @@ class WhyExploit(gdb.Command):
     def invoke(self, arg, from_tty):
         from whydbg import pwndraft
         pwndraft.run(arg)
+
+
+class WhyTaint(gdb.Command):
+    """why taint <expr> | --input [offset]: follow data, both ways.
+
+    Backward (`why taint <expr>`): where the value or memory last came from -
+    the instruction that wrote it (re-running with a watchpoint for a tracked
+    heap address), what it is (controlled? a pointer to what?), and everywhere
+    the same bytes sit. Forward (`why taint --input`): which registers, the
+    program counter and the crash values came from the input, and at which
+    offset; `why taint --input N` finds everywhere the input's byte N reached."""
+
+    def __init__(self):
+        super().__init__("why taint", gdb.COMMAND_USER, gdb.COMPLETE_EXPRESSION)
+
+    def invoke(self, arg, from_tty):
+        from whydbg import taint
+        taint.run(arg)
 
 
 class WhyWhoWrote(gdb.Command):
@@ -1219,6 +1254,8 @@ def register() -> None:
     WhyStruct()
     WhyExport()
     WhyExploit()
+    WhyDiff()
+    WhyTaint()
     WhySummary()
     WhyGraph()
     WhyReport()

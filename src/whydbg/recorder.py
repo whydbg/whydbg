@@ -151,9 +151,11 @@ class _NoContext:
 
 
 def record(start: int, end: int, target_frame: Optional["gdb.Frame"] = None,
-           max_steps: int = MAX_STEPS, progress=None, on_step=None) -> Optional[Recording]:
+           max_steps: int = MAX_STEPS, progress=None, on_step=None,
+           run_args: Optional[str] = None, remember: bool = True) -> Optional[Recording]:
     """Re-run the program and record the call of [start, end) that was live at
-    the crash (the one target_frame belongs to; else the last call)."""
+    the crash (the one target_frame belongs to; else the last call). run_args,
+    when given, replaces the original arguments (for `why diff`)."""
     global LAST
     target_sp = None
     if target_frame is not None and target_frame.older() is not None:
@@ -161,7 +163,7 @@ def record(start: int, end: int, target_frame: Optional["gdb.Frame"] = None,
     with gp.quiet(), _NoContext():
         bp = _CountBP(start, target_sp)
         try:
-            gp.launch()
+            gp.launch(run_args)
         finally:
             calls, matching = bp.count, list(bp.matching)
             bp.delete()
@@ -169,7 +171,7 @@ def record(start: int, end: int, target_frame: Optional["gdb.Frame"] = None,
             # the stack moved (environment differences): fall back to the last call
             bp = _CountBP(start, None)
             try:
-                gp.launch()
+                gp.launch(run_args)
             finally:
                 calls, matching = bp.count, list(bp.matching)
                 bp.delete()
@@ -183,7 +185,7 @@ def record(start: int, end: int, target_frame: Optional["gdb.Frame"] = None,
         gp.TRACKER.clear()
         bp = _CountBP(start, None, stop_at=call)
         try:
-            gp.launch()
+            gp.launch(run_args)
         finally:
             stopped_at = bp.count
             bp.delete()
@@ -195,7 +197,8 @@ def record(start: int, end: int, target_frame: Optional["gdb.Frame"] = None,
         finally:
             if not was_tracking:
                 gp.track_off()
-    LAST = rec
+    if remember:
+        LAST = rec
     return rec
 
 
