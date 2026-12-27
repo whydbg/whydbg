@@ -18,7 +18,7 @@ A wrong verdict with a reproducer is worth more than a feature request.
 ## Set up
 
 ```sh
-git clone https://github.com/whydbg/whydbg
+git clone https://github.com/sy2n0/whydbg
 cd whydbg
 pip install -e .          # or just add src/ to PYTHONPATH
 ```
