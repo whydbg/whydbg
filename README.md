@@ -256,6 +256,23 @@ freelist pointer — what a use-after-free usually touches) and the 8-byte
 redzone past each live block (where a linear overflow lands first), over a
 rolling window of the most recent blocks. No recompile, no special allocator.
 
+### Suggested: `why fix`
+
+```
+(gdb) why fix
+ ⚒ CANDIDATE FIX ──────── review before applying · whydbg edits no files
+   guard `e` before it is dereferenced
+   at lookup.c:22 (main)
+   + if (e == NULL)
+   +     return;   /* or handle the missing value */
+```
+
+`why fix` turns the verdict into the smallest source change that would stop the
+crash — guard a NULL pointer, null a freed one, bound a write, validate an
+assertion — with the real variable names read from the frame. It is a
+suggestion to review, not a guaranteed patch: whydbg prints it and never edits
+a file.
+
 ## Ask Claude Code or Codex
 
 With `claude` or `codex` installed and logged in, `why ask` hands the crash to the

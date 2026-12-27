@@ -1058,6 +1058,7 @@ class WhyCommand(gdb.Command):
                    too, but use `why is p` for a name GDB reads as a subcommand
     why trace      re-run with heap tracking to find the bad write
     why guard on   catch a use-after-free or overflow live, before the crash
+    why fix        suggest a source change that would stop this crash
     why record on  turn on execution history, before the crash
     why rewind     reverse-execute the recorded run to the bad write (no re-run)
     why tui        browse the crash and the heap in a full-screen view
@@ -1236,6 +1237,25 @@ class WhyGuard(gdb.Command):
             print("whydbg guard: off")
             return
         raise gdb.GdbError("usage: why guard [on|off]")
+
+
+class WhyFix(gdb.Command):
+    """why fix: suggest a source change that would stop this crash.
+
+    A candidate, not a guaranteed patch -- whydbg prints it and never edits a
+    file. It turns the verdict into the smallest fix for the bug kind (guard a
+    NULL pointer, null a freed one, bound a write, validate an assertion...),
+    with the real variable names where they can be read from the frame."""
+
+    def __init__(self):
+        super().__init__("why fix", gdb.COMMAND_USER)
+
+    def invoke(self, arg, from_tty):
+        from whydbg import analysis, fix
+        if not crashed():
+            raise gdb.GdbError("whydbg: no crash to fix yet (run the program until it crashes).")
+        r = analysis.explain_crash(rerun=False)
+        print(fix.format_fix(fix.suggest_fix(r)))
 
 
 class WhyRecord(gdb.Command):
@@ -1629,6 +1649,7 @@ def register() -> None:
     WhyExplain()
     WhyTrace()
     WhyGuard()
+    WhyFix()
     WhyRecord()
     WhyRewind()
     WhyWhoWrote()
