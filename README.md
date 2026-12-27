@@ -64,6 +64,14 @@ because it hooks `malloc`/`free` by name, not by allocator layout. The instant
 heap introspection (chunk headers, free lists) is glibc-only; on musl `why`
 says so and points you at `why trace`.
 
+**Rust:** `why` recognises a Rust panic (which aborts via `SIGABRT`) and names it —
+*index out of bounds* versus a general panic — instead of leaving you in the bare
+`pthread_kill`/`abort` frames, and it adds no exploitability rating to a controlled
+abort. Rust's own `thread '...' panicked at FILE:LINE` line still names the exact spot,
+so whydbg points at it rather than guess from the (often truncated) abort stack. Where
+whydbg earns its keep on Rust is the crash Rust can't explain for you — a real `SIGSEGV`
+from `unsafe`/FFI or a raw pointer — which gets the same memory verdict as C.
+
 ## Install
 
 ```sh

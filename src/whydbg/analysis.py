@@ -71,6 +71,26 @@ def first_user(frames: List["gdb.Frame"]) -> Optional["gdb.Frame"]:
     return next((f for f in frames if is_user(f)), None)
 
 
+_RUST_PANIC_MARKERS = ("rust_panic", "rust_begin_unwind", "begin_panic", "panic_fmt",
+                       "__rust_start_panic", "rust_panic_with_hook", "panic_bounds_check")
+
+
+def rust_panic_info(frames: List["gdb.Frame"]):
+    """Recognise a Rust panic (which aborts via SIGABRT with panic=abort) so
+    whydbg names it instead of showing the bare pthread_kill/abort frames. The
+    frame names are reliable; the panic's own `thread '...' panicked at
+    FILE:LINE` message -- printed to stderr before the abort -- names the exact
+    index, length and source line better than a post-abort stack can, so whydbg
+    points at it rather than guessing from the (often truncated) unwind."""
+    names = [(f.name() or "") for f in frames]
+    if not any(m in n for n in names for m in _RUST_PANIC_MARKERS):
+        return None
+    kind = "panic"
+    if any("panic_bounds_check" in n for n in names):
+        kind = "index-out-of-bounds"
+    return {"kind": kind}
+
+
 def crash_frame_locals(limit: int = 6):
     """The arguments and locals of the frame the crash is in, each rendered the
     way GDB's `print` would -- so a std::string reads as its text and a vector
@@ -1727,6 +1747,7 @@ def explain_crash(rerun: bool = True) -> dict:
         "backtrace": [frame_of(f).to_dict() for f in frames[:10]],
         "abort_message": abort_message(frames),
         "assertion": assertion_info(frames),
+        "rust_panic": rust_panic_info(frames),
         "threads": gp.thread_info(),
         "crashed_in_allocator": crashed_in_alloc,
         "unfinished_free": undone.to_dict() if undone else None,
@@ -2159,6 +2180,20 @@ def _verdict(r: dict, h: Optional[heapmod.Heap] = None) -> Tuple[dict, List[dict
             text += f", first at {_site(write_steps[0]['site'])}"
         text += ", over the stack canary; the stack protector aborted on return"
         return done("stack-buffer-overflow", text, write_steps[:1])
+
+    # A1. a Rust panic (aborts via SIGABRT). Check before the glibc assertion
+    # path, which also lands on SIGABRT.
+    rp = r.get("rust_panic")
+    if rp:
+        if rp["kind"] == "index-out-of-bounds":
+            text = ("Rust panic: index out of bounds -- an index ran past the end of a slice "
+                    "or array. Rust printed the exact index, length and source line in its "
+                    "`thread '...' panicked at FILE:LINE` message above.")
+            return done("index-out-of-bounds", text, [])
+        text = ("Rust panic: the program called panic! (an unwrap/expect on None or Err, an "
+                "overflow, or an explicit panic). Rust's `thread '...' panicked at FILE:LINE` "
+                "message above names the reason and the exact source line.")
+        return done("rust-panic", text, [])
 
     # A2. a failed assertion
     asrt = r.get("assertion")
@@ -2903,7 +2938,7 @@ def format_report(r: dict, footer: bool = True) -> str:
     # The locals and arguments where the crash is, rendered as `print` would --
     # so the user reads t.name = "hello" instead of typing `p` for each one, and
     # a std::string/vector shows its contents when the printers are loaded.
-    if r.get("mode", "instant") != "asan":
+    if r.get("mode", "instant") != "asan" and v["kind"] not in ("rust-panic", "index-out-of-bounds"):
         try:
             locals_rows, raw_stl = crash_frame_locals()
         except Exception:
@@ -2921,7 +2956,8 @@ def format_report(r: dict, footer: bool = True) -> str:
 
     # Controlled aborts are not memory-safety bugs; an exploitability rating is
     # noise for them.
-    _NO_EXPLOIT = {"assertion-failed", "stack-exhaustion", "divide-by-zero"}
+    _NO_EXPLOIT = {"assertion-failed", "stack-exhaustion", "divide-by-zero",
+                   "rust-panic", "index-out-of-bounds"}
     ex = r.get("exploit") or {}
     if ex.get("rating") and bad and v["kind"] not in _NO_EXPLOIT:
         colors = {"EXPLOITABLE": C.RED + C.BOLD, "LIKELY": C.RED, "POSSIBLE": C.YELLOW}

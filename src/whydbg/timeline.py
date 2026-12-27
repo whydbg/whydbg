@@ -237,6 +237,8 @@ KIND_TITLE = {
     "stack-exhaustion": "stack exhaustion (runaway recursion)",
     "assertion-failed": "assertion failed",
     "divide-by-zero": "divide by zero",
+    "rust-panic": "Rust panic",
+    "index-out-of-bounds": "index out of bounds",
     "unknown": "crash",
 }
 
