@@ -574,17 +574,32 @@ def _rl(seq: str) -> str:
 
 
 def _arrow() -> str:
-    """`➤` where GDB's host charset can encode it, else a plain `>`.
+    """`➤` only where every layer that touches the prompt can encode it, else
+    a plain `>`.
 
-    GDB writes the prompt in its host-charset, not sys.stdout.encoding; a
-    non-encodable char makes GDB drop the hook and fall back to `(gdb)`."""
+    GDB's `host-charset` can read UTF-8 while Python still writes the prompt
+    through an ASCII locale (LANG=C): the `➤` then raises UnicodeEncodeError
+    on every prompt and GDB drops the hook. So require the char to encode in
+    GDB's host-charset *and* in Python's locale and stdout encodings; any one
+    that cannot (or is unknown) falls back to `>`."""
+    import locale
+    encs = [locale.getpreferredencoding(False), getattr(sys.stdout, "encoding", None)]
     try:
         cs = gdb.execute("show host-charset", to_string=True)
-        if "UTF-8" in cs or "utf8" in cs.lower().replace("-", ""):
-            return "\u27a4"
+        # "... is "auto; currently UTF-8"." -> take the word after "currently",
+        # else the last quoted/trailing token.
+        m = re.search(r"currently\s+([\w-]+)", cs) or re.search(r"([\w-]+)[\".\s]*$", cs.strip())
+        encs.append(m.group(1) if m else None)
     except Exception:
-        pass
-    return ">"
+        encs.append(None)
+    for enc in encs:
+        if not enc:
+            return ">"
+        try:
+            "\u27a4".encode(enc)
+        except (LookupError, UnicodeError):
+            return ">"
+    return "\u27a4"
 
 
 def _prompt_hook(current):
@@ -1284,7 +1299,7 @@ class WhyHints(gdb.Command):
 
 
 class WhyPrompt(gdb.Command):
-    """why prompt [auto|on|off]: the `why➤` prompt.
+    """why prompt [auto|on|off]: the whydbg prompt.
 
     auto (default) uses it only in plain GDB and leaves pwndbg's or GEF's
     prompt alone; on forces it everywhere; off keeps GDB's `(gdb)`."""
