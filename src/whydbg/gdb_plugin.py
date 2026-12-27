@@ -465,29 +465,22 @@ def track_off() -> None:
 # already have.
 
 GUARD = "off"              # "off" | "on"
-_GUARD_MAX = 4             # hardware watchpoints are few; guard the newest few
-_GUARD_WATCHES: Dict[int, "gdb.Breakpoint"] = {}
+_GUARD_MAX = 4             # total hardware watchpoints we may hold at once
+_GUARD_BLOCKS: List[dict] = []   # each: {"base", "kind", "info", "wps":[_GuardWP]}
 GUARD_HIT: Optional[dict] = None   # the access the guard caught, for the report
 
 
 class _GuardWP(gdb.Breakpoint):
-    """Watch an 8-byte window and stop only when the *program* touches it.
+    """Watch one 8-byte slot and stop only when the *program* touches it.
     Accesses from the allocator or libc (free writing its freelist, malloc
     reusing the chunk, memcpy) pass through, so the stop is a real bug."""
 
-    def __init__(self, addr: int, kind: str, info: dict):
-        # One hardware watchpoint = 8 bytes (aarch64/x86 cannot cover a whole
-        # block in one register, and a software watchpoint would single-step the
-        # whole program). For a freed block that is user+0: its first field, the
-        # freelist/next pointer, a vtable -- what a use-after-free usually
-        # touches. For a live block it is the 8 bytes just past the end, where a
-        # linear overflow lands first.
+    def __init__(self, addr: int, block: dict):
         super().__init__(f"*(unsigned long*){addr}",
                          type=gdb.BP_WATCHPOINT, wp_class=gdb.WP_ACCESS, internal=True)
         self.silent = True
-        self.guard_addr = addr
-        self.guard_kind = kind    # "uaf" | "overflow"
-        self.guard_info = info
+        self.addr = addr
+        self.block = block
 
     def stop(self):
         try:
@@ -497,54 +490,83 @@ class _GuardWP(gdb.Breakpoint):
         if is_system_frame(frame) or _is_wrapper(frame):
             return False
         global GUARD_HIT
-        GUARD_HIT = {"kind": self.guard_kind, "addr": self.guard_addr, **self.guard_info}
+        b = self.block
+        GUARD_HIT = {"kind": b["kind"], "addr": self.addr, **b["info"]}
         _print_guard_hit()
         return True
 
 
-def _guard_watch(addr: int, kind: str, info: dict) -> None:
-    if not addr or addr in _GUARD_WATCHES or GUARD != "on":
-        return
-    try:
-        _GUARD_WATCHES[addr] = _GuardWP(addr, kind, info)
-    except gdb.error:
-        return
-    while len(_GUARD_WATCHES) > _GUARD_MAX:          # evict the oldest
-        old = next(iter(_GUARD_WATCHES))
-        _guard_unwatch(old)
+def _guard_count() -> int:
+    return sum(len(b["wps"]) for b in _GUARD_BLOCKS)
 
 
-def _guard_unwatch(addr: int) -> None:
-    bp = _GUARD_WATCHES.pop(addr, None)
-    if bp is not None and bp.is_valid():
-        bp.delete()
+def _guard_drop(block: dict) -> None:
+    for wp in block["wps"]:
+        if wp.is_valid():
+            wp.delete()
+    if block in _GUARD_BLOCKS:
+        _GUARD_BLOCKS.remove(block)
+
+
+def _guard_remove_base(base: int) -> None:
+    for b in [b for b in _GUARD_BLOCKS if b["base"] == base]:
+        _guard_drop(b)
+
+
+def _guard_add(base: int, kind: str, info: dict, offsets: List[int]) -> None:
+    """Guard `base` by watching 8 bytes at each offset. Hardware watchpoints
+    cover 8 bytes each and there are only a few, so cover as much of this block
+    as the budget allows and evict the oldest guarded blocks to make room --
+    the most recently freed block is the one a use-after-free is most likely to
+    touch, so it gets full coverage."""
+    if GUARD != "on" or not base:
+        return
+    _guard_remove_base(base)
+    want = offsets[:_GUARD_MAX]
+    while _GUARD_BLOCKS and _guard_count() + len(want) > _GUARD_MAX:
+        _guard_drop(_GUARD_BLOCKS[0])            # oldest first
+    block = {"base": base, "kind": kind, "info": info, "wps": []}
+    for off in want:
+        if _guard_count() + len(block["wps"]) >= _GUARD_MAX and block["wps"]:
+            break
+        try:
+            block["wps"].append(_GuardWP(base + off, block))
+        except gdb.error:
+            break
+    if block["wps"]:
+        _GUARD_BLOCKS.append(block)
+
+
+def _guard_clear() -> None:
+    for b in list(_GUARD_BLOCKS):
+        _guard_drop(b)
 
 
 def _guard_on_free(ev) -> None:
-    """A block was freed: watch it for a later read or write (use-after-free)."""
+    """A block was freed: watch the whole block for a later read or write, so a
+    use-after-free at any offset is caught (not just the first field)."""
     if GUARD != "on" or not ev.addr:
         return
     hist = TRACKER.history(ev.addr)
     a = hist[-1] if hist else None
-    size = a.size if a else None
-    _guard_watch(ev.addr, "uaf", {
-        "size": size,
+    size = a.size if a else 8
+    nslots = max(1, (min(size, _GUARD_MAX * 8) + 7) // 8)
+    _guard_add(ev.addr, "uaf", {
+        "size": a.size if a else None,
         "alloc_site": str(a.alloc.frames[0]) if a and a.alloc.frames else None,
         "free_site": str(ev.frames[0]) if ev.frames else None,
-    })
+    }, [8 * i for i in range(nslots)])
 
 
 def _guard_on_alloc(addr: int, size: int) -> None:
-    """A block was handed out: stop guarding it as freed, and watch the bytes
+    """A block was handed out: stop guarding it as freed, and watch the 8 bytes
     just past it for a linear overflow."""
     if GUARD != "on" or not addr:
         return
-    _guard_unwatch(addr)                 # reused: no longer a freed block
+    _guard_remove_base(addr)             # reused: no longer a freed block
     if size:
-        _guard_watch(addr + size, "overflow", {
-            "size": size, "base": addr,
-            "alloc_site": None,
-        })
+        _guard_add(addr + size, "overflow", {"size": size, "base": addr,
+                                             "alloc_site": None}, [0])
 
 
 def _print_guard_hit() -> None:
@@ -1150,6 +1172,19 @@ def _hexify(o):
     return json.dumps(o, default=str)
 
 
+def _nothing_crashed_note() -> str:
+    """Shown instead of a raw GdbError when there is no crash to explain. A bug
+    that does not kill the program is the common case whydbg must not fall
+    silent on."""
+    if not is_live():
+        return ("whydbg: no program is running and no core is loaded. `run` it (or load a "
+                "core), and `why` names the crash.")
+    return ("whydbg: nothing has crashed yet. If a bug is not killing the program -- a "
+            "use-after-free that reads still-mapped memory, an overflow into a live "
+            "neighbour -- it will not raise a signal. Turn on `why guard on` and reproduce: "
+            "it catches the bad access live, before (or without) any crash.")
+
+
 class WhyExplain(gdb.Command):
     """why explain [--json]: why the program crashed, from the stopped process alone.
 
@@ -1163,6 +1198,9 @@ class WhyExplain(gdb.Command):
     def invoke(self, arg, from_tty):
         from whydbg import analysis
         flags, _ = _split_flags(arg)
+        if not crashed():
+            print(_nothing_crashed_note())
+            return
         r = analysis.explain_crash(rerun=False)
         print(_hexify(r) if "--json" in flags else analysis.format_report(r))
 
@@ -1195,7 +1233,13 @@ class WhyTrace(gdb.Command):
                       f"To trace, start it again, attach, run `why trace` before it crashes "
                       f"(tracking then starts at once) and `continue`.")
             return
-        r = analysis.explain_crash(rerun=True)
+        try:
+            r = analysis.explain_crash(rerun=True)
+        except gdb.GdbError:
+            # The re-run finished without crashing: a bug that does not raise a
+            # signal. Point at the guard instead of leaking a raw error.
+            print(_nothing_crashed_note())
+            return
         print(_hexify(r) if "--json" in flags else analysis.format_report(r))
 
 
@@ -1218,22 +1262,20 @@ class WhyGuard(gdb.Command):
         global GUARD
         a = arg.strip().lower()
         if a in ("", "status"):
-            extra = f" ({len(_GUARD_WATCHES)} blocks watched)" if GUARD == "on" else ""
+            extra = f" ({len(_GUARD_BLOCKS)} blocks, {_guard_count()} watchpoints)" if GUARD == "on" else ""
             print(f"whydbg guard: {GUARD}{extra}")
             return
         if a == "on":
-            if not is_live():
-                raise gdb.GdbError("whydbg: start the program first (e.g. `break main`, `run`), "
-                                   "then `why guard on`, then `continue`.")
             track_on()
             GUARD = "on"
-            print(f"whydbg guard: on -- watching the {_GUARD_MAX} most recent freed blocks "
-                  f"and overflow redzones. `continue` and let it run.")
+            tail = ("`continue` and let it run." if is_live()
+                    else "now `run` the program (or `continue`).")
+            print(f"whydbg guard: on -- fully watching recently freed blocks (up to "
+                  f"{_GUARD_MAX} hardware watchpoints) and overflow redzones. {tail}")
             return
         if a == "off":
             GUARD = "off"
-            for addr in list(_GUARD_WATCHES):
-                _guard_unwatch(addr)
+            _guard_clear()
             print("whydbg guard: off")
             return
         raise gdb.GdbError("usage: why guard [on|off]")
@@ -1253,7 +1295,8 @@ class WhyFix(gdb.Command):
     def invoke(self, arg, from_tty):
         from whydbg import analysis, fix
         if not crashed():
-            raise gdb.GdbError("whydbg: no crash to fix yet (run the program until it crashes).")
+            print(_nothing_crashed_note())
+            return
         r = analysis.explain_crash(rerun=False)
         print(fix.format_fix(fix.suggest_fix(r)))
 

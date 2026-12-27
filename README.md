@@ -230,10 +230,8 @@ but it needs you to recompile. `why guard` does the same on the binary you
 already have:
 
 ```
-(gdb) break main
-(gdb) run
 (gdb) why guard on
-(gdb) continue
+(gdb) run
 
  ✖ USE AFTER FREE ─────────────────────── guard · caught live, before the crash
    the program just touched 0x5555...2a0, inside a 32-byte block that it had
@@ -250,11 +248,15 @@ the block's allocate and free sites — before the eventual crash, or when there
 would never be one. Allocator and libc accesses (free writing its freelist,
 malloc reusing the chunk) pass through, so a stop is a real bug.
 
-A hardware watchpoint covers 8 bytes, and there are only a few, so the guard
-watches the first 8 bytes of each freed block (its first field, a vtable, a
-freelist pointer — what a use-after-free usually touches) and the 8-byte
-redzone past each live block (where a linear overflow lands first), over a
-rolling window of the most recent blocks. No recompile, no special allocator.
+Turn it on before `run` (or at any breakpoint) — a use-after-free that reads
+still-mapped memory never raises a signal, so the guard, not a crash, is what
+catches it.
+
+A hardware watchpoint covers 8 bytes and there are only a few, so the guard
+spends them covering the *whole* of the most recently freed block (a
+use-after-free at any offset is caught, not just the first field) plus the
+8-byte redzone past each live block (where a linear overflow lands first),
+evicting older freed blocks to make room. No recompile, no special allocator.
 
 ### Suggested: `why fix`
 

@@ -21,4 +21,18 @@ check "the access: main"
 if echo "$OUT" | grep -qE "SIGSEGV|exited normally|exited with code"; then
   echo "FAIL: program was not stopped at the access by the guard"; fail=1
 fi
+# A use-after-free at offset 16 that never crashes (freed block still mapped):
+# the guard must catch it anyway, armed before `run`, proving whole-block
+# coverage and that a non-crashing bug is not invisible.
+gcc -g -O0 -w -o guard-deep ../tests/integration/guard_deep.c
+DOUT=$(gdb -q -nx -batch -ex "set debuginfod enabled off" -ex "set confirm off" \
+  -x ../src/whydbg/gdbinit.py -ex "why hints off" \
+  -ex "why guard on" -ex run \
+  guard-deep </dev/null 2>&1 | sed 's/\x1b\[[0-9;]*m//g')
+echo "$DOUT"
+echo "$DOUT" | grep -qF "USE AFTER FREE" || { echo "MISSING(deep): USE AFTER FREE at offset 16"; fail=1; }
+if echo "$DOUT" | grep -qE "welcome|exited normally"; then
+  echo "FAIL(deep): non-crashing UAF slipped past the guard"; fail=1
+fi
+
 [ "$fail" = 0 ] && echo "guard_smoke: OK" || { echo "guard_smoke: FAIL"; exit 1; }
