@@ -345,3 +345,91 @@ def format_rewind(res: dict) -> str:
             val = f"  {C.DIM}set to {w['set_to']}{C.RESET}" if w.get("set_to") else ""
             out.append(f"     {C.MAGENTA}wrote{C.RESET}  {loc}{via}{val}")
     return "\n".join(out)
+
+
+def _eval_in_scope(expr: str):
+    """Evaluate `expr` in the selected frame; if it is not visible there (e.g.
+    the crash is in libc), climb to the frames where it is. Returns (value,
+    error)."""
+    try:
+        return gdb.parse_and_eval(expr), None
+    except gdb.error as e:
+        first = str(e)
+    try:
+        saved = gdb.selected_frame()
+    except gdb.error:
+        saved = None
+    try:
+        f = gdb.newest_frame()
+    except gdb.error:
+        return None, first
+    while f is not None:
+        try:
+            f.select()
+            return gdb.parse_and_eval(expr), None
+        except gdb.error:
+            f = f.older()
+    if saved is not None:
+        try:
+            saved.select()
+        except gdb.error:
+            pass
+    return None, first
+
+
+def why_expr(expr: str) -> dict:
+    """"Why is this value what it is?" -- reverse-execute the recorded run to
+    the writes that set `expr`, for any lvalue, at any point, not just the
+    crash. Needs execution history (`why record on`)."""
+    res: dict = {"ok": False, "expr": expr, "error": None, "parse_error": False,
+                 "writes": [], "value": None, "addr": None}
+    if not active():
+        res["error"] = ("no execution history -- `why record on`, reproduce, then "
+                        f"`why {expr}`")
+        return res
+    val, err = _eval_in_scope(expr)
+    if val is None:
+        res["error"] = err
+        res["parse_error"] = True
+        return res
+    addr = val.address
+    if addr is None:
+        res["error"] = f"`{expr}` has no address; ask about a variable or `*ptr`, not a computed value"
+        return res
+    res["addr"] = int(addr)
+    try:
+        res["value"] = int(val)
+    except (gdb.error, Exception):
+        res["value"] = None
+    _silence_on()
+    try:
+        res["writes"] = _walk_one(int(addr))
+        _goto_end()   # leave execution back at the end, not in the past
+    finally:
+        _silence_off()
+    res["ok"] = True
+    return res
+
+
+def format_expr(res: dict) -> str:
+    C = gp
+    if res.get("error"):
+        hint = ("  (and not a `why` subcommand; `help why`)" if res.get("parse_error") else "")
+        return f"whydbg: {res['error']}{hint}"
+    expr, writes = res["expr"], res["writes"]
+    val = res.get("value")
+    vs = f" = {val:#x}" if isinstance(val, int) else ""
+    out = [f"{C.BOLD}Why is `{expr}`{vs}?{C.RESET}  {C.DIM}the writes that set it, "
+           f"newest first, from the recorded run{C.RESET}"]
+    if not writes:
+        out.append(f"   {C.DIM}no write to it in the recording -- set before recording began, "
+                   f"or never written{C.RESET}")
+        return "\n".join(out)
+    for w in writes:
+        loc = (f"{w['func']} ({w['file']}:{w['line']})"
+               if w.get("file") and w.get("line") else
+               (w.get("func") or f"0x{w['pc']:x}"))
+        via = f" {C.DIM}via {w['via']}{C.RESET}" if w.get("via") else ""
+        val_s = f"  {C.DIM}set to {w['set_to']}{C.RESET}" if w.get("set_to") else ""
+        out.append(f"   {C.MAGENTA}wrote{C.RESET}  {loc}{via}{val_s}")
+    return "\n".join(out)

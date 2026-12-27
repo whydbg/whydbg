@@ -1053,7 +1053,11 @@ class WhyCommand(gdb.Command):
     """whydbg: ask your debugger why the program crashed.
 
     why            the verdict, instantly (same as `why explain`)
+    why is <expr>  why is this value what it is? reverse to the writes that set
+                   it (any lvalue; needs `why record on`). `why <expr>` works
+                   too, but use `why is p` for a name GDB reads as a subcommand
     why trace      re-run with heap tracking to find the bad write
+    why guard on   catch a use-after-free or overflow live, before the crash
     why record on  turn on execution history, before the crash
     why rewind     reverse-execute the recorded run to the bad write (no re-run)
     why tui        browse the crash and the heap in a full-screen view
@@ -1063,8 +1067,19 @@ class WhyCommand(gdb.Command):
         super().__init__("why", gdb.COMMAND_USER, prefix=True)
 
     def invoke(self, arg, from_tty):
-        if arg.strip():
-            raise gdb.GdbError(f"whydbg: unknown subcommand `{arg.strip()}`; `help why` lists them")
+        expr = arg.strip()
+        if expr:
+            # `why <expr>` / `why is <expr>`: ask why a value is what it is --
+            # reverse-execute the recording to the writes that set it. Use the
+            # `is` form for a one-letter name like `p`, which GDB would otherwise
+            # read as an abbreviated subcommand (`why p` -> `why prompt`).
+            if expr == "is":
+                raise gdb.GdbError("usage: why is <expr>  (e.g. `why is len`)")
+            if expr.startswith("is "):
+                expr = expr[3:].strip()
+            from whydbg import rewind
+            print(rewind.format_expr(rewind.why_expr(expr)))
+            return
         gdb.execute("why explain", from_tty)
 
 

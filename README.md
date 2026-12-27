@@ -208,6 +208,21 @@ rewind. Software record single-steps, so it can be slow and, on a glibc abort
 (`free(): double free detected`), GDB's own recorder is fragile — whydbg stops
 at the abort so the history survives and GDB does not.
 
+With history on you can also ask about **any value, not just the crash**:
+
+```
+(gdb) why is p
+ Why is `p` = 0x0?  the writes that set it, newest first, from the recorded run
+    wrote  advance (conn.c:3)  set to 0x0
+    wrote  main (conn.c:6)     set to 0x7fff…ba8
+```
+
+`why is <expr>` takes any lvalue (`why is len`, `why is node->count`, `why is
+*slot`) and reverse-executes to the writes that produced it — root-causing a
+value the way you would ask a colleague. (`why <expr>` works too; use the `is`
+form for a one-letter name like `p`, which GDB would otherwise read as an
+abbreviated subcommand.)
+
 ### Guarded: `why guard` — ASan without a rebuild
 
 ASan catches a use-after-free or overflow at the access, not at a later crash —
