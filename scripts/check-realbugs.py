@@ -103,8 +103,13 @@ CASES = [
             ("5.4.6-8", "active lines of a vararg function without debug info", "null-deref",
              ["nextline"], None),
             ("5.4.4-11", "corrupted binary file", "out-of-bounds", ["sizeupvalues"], None),
+            # Labelled a use-after-free, but it is really a type confusion: an
+            # escaped Proto (tag 9) indexes mt[LUA_NUMTAGS] at mt[9], one past the
+            # end, reading the next chunk's size field 0x290|PREV_INUSE = 0x291,
+            # then dereferenced as a Table*. whydbg names the dynamic null-deref;
+            # the root cause (lapi.c:693, escaped via findlocal) needs `why ask`.
             ("5.2.0-5", "internal values escape through the debug API", "use-after-free", [],
-             "names the bad `t` = 0x291 it ends in, not the escaped value"),
+             "the 0x291 it ends in is one-past mt[9], a type confusion, not a UAF"),
             # CVE root is a use-after-free, but what the crash shows dynamically is
             # an out-of-bounds read: `uv < p->sizeupvalues` (= 0) was an assert the
             # build compiled out, so `p->upvalues[uv]` ran unchecked.
