@@ -1,0 +1,45 @@
+name: Bug report
+description: whydbg crashed, errored, or misbehaved (not a wrong verdict).
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        For a *wrong verdict* (whydbg named the wrong bug), use the "Wrong or missing verdict" template instead.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you ran, what you expected, what you got. Include the command and any Python traceback.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: The commands, in order, from `gdb` to the failure.
+      render: text
+    validations:
+      required: true
+  - type: input
+    id: gdb
+    attributes:
+      label: GDB version
+      description: Output of `gdb --version` (first line).
+    validations:
+      required: true
+  - type: dropdown
+    id: arch
+    attributes:
+      label: Architecture
+      options:
+        - x86-64
+        - aarch64
+        - other
+    validations:
+      required: true
+  - type: input
+    id: others
+    attributes:
+      label: Other GDB plugins loaded
+      description: pwndbg, GEF, peda, none.

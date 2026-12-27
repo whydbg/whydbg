@@ -207,6 +207,8 @@ function on both runs and compares them: where control flow first split, which l
 only one run, and the values that differed. The second input is whatever you would type
 after `run` (`why diff < good.txt`).
 
+![why diff: a crashing input next to a surviving one](docs/diff.gif)
+
 ```
 (gdb) run < crash.txt
 (gdb) why diff < good.txt
@@ -425,6 +427,11 @@ Adding a bug example is adding a test.
 
 Working from macOS: `scripts/check-examples.sh` and `scripts/whydbg-docker ./prog` run the
 same things in an arm64 Linux container (`docker/Dockerfile`).
+
+## Contributing
+
+A crash whydbg gets wrong is the most useful report. See [CONTRIBUTING.md](CONTRIBUTING.md)
+and the "Wrong or missing verdict" issue template.
 
 ## License
 

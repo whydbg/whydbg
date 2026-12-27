@@ -1,0 +1,60 @@
+name: Wrong or missing verdict
+description: whydbg named the wrong bug, or could not name it. This is the report I want most.
+labels: ["wrong-verdict"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        A wrong verdict with a reproducer is the most useful bug report. A minimal program or input beats a long description.
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproducer
+      description: The smallest program or input that triggers it. Paste the source if you can share it, or attach the binary.
+      render: c
+    validations:
+      required: true
+  - type: textarea
+    id: got
+    attributes:
+      label: What `why` printed
+      description: The output of `why` (and `why trace` if you ran it). Paste the text, not a screenshot.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What the bug actually was
+      description: The real cause — use-after-free, overflow, the line and pointer, etc.
+    validations:
+      required: true
+  - type: input
+    id: gdb
+    attributes:
+      label: GDB version
+      description: Output of `gdb --version` (first line).
+    validations:
+      required: true
+  - type: dropdown
+    id: arch
+    attributes:
+      label: Architecture
+      options:
+        - x86-64
+        - aarch64
+        - other (say which in the reproducer)
+    validations:
+      required: true
+  - type: input
+    id: glibc
+    attributes:
+      label: glibc version
+      description: Output of `ldd --version` (first line).
+    validations:
+      required: true
+  - type: input
+    id: others
+    attributes:
+      label: Other GDB plugins loaded
+      description: pwndbg, GEF, peda, none. Helps rule out interactions.

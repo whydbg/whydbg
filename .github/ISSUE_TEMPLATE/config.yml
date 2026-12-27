@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Feature idea or question
+    url: https://github.com/whydbg/whydbg/discussions
+    about: Propose a command or ask how something works. Wrong verdicts belong in an issue.
