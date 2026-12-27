@@ -9,7 +9,7 @@ Set Theme "Catppuccin Mocha"
 Set TypingSpeed 45ms
 
 Hide
-Type "cp build/old/2.27/heapnote /tmp/heapnote && patchelf --set-interpreter $PWD/build/glibc/2.27/ld.so --force-rpath --set-rpath $PWD/build/glibc/2.27 /tmp/heapnote && cp examples/ctf/poison.txt /tmp/ && cd /tmp && export PS1='$ ' && clear" Enter
+Type "echo 'source /work/src/whydbg/gdbinit.py' > ~/.gdbinit && cp build/old/2.27/heapnote /tmp/heapnote && patchelf --set-interpreter $PWD/build/glibc/2.27/ld.so --force-rpath --set-rpath $PWD/build/glibc/2.27 /tmp/heapnote && cp examples/ctf/poison.txt /tmp/ && cd /tmp && export PS1='$ ' && clear" Enter
 Sleep 1s
 Show
 

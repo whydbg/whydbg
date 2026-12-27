@@ -9,7 +9,7 @@ Set Theme "Catppuccin Mocha"
 Set TypingSpeed 42ms
 
 Hide
-Type "gcc -g -O0 -w -o /tmp/dd /work/tests/integration/diff_demo.c && printf '5\n' >/tmp/good.in && printf '1\n' >/tmp/crash.in && cd /tmp && export PS1='$ ' && clear" Enter
+Type "echo 'source /work/src/whydbg/gdbinit.py' > ~/.gdbinit && gcc -g -O0 -w -o /tmp/dd /work/tests/integration/diff_demo.c && printf '5\n' >/tmp/good.in && printf '1\n' >/tmp/crash.in && cd /tmp && export PS1='$ ' && clear" Enter
 Sleep 1s
 Show
 

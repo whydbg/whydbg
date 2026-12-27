@@ -9,7 +9,7 @@ Set Theme "Catppuccin Mocha"
 Set TypingSpeed 42ms
 
 Hide
-Type "gcc -O0 -w -o /tmp/items /work/tests/integration/struct_demo.c && strip /tmp/items && cd /tmp && export PS1='$ ' && clear" Enter
+Type "echo 'source /work/src/whydbg/gdbinit.py' > ~/.gdbinit && gcc -O0 -w -o /tmp/items /work/tests/integration/struct_demo.c && strip /tmp/items && cd /tmp && export PS1='$ ' && clear" Enter
 Sleep 1s
 Show
 
