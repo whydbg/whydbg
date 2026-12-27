@@ -1081,6 +1081,7 @@ class WhyCommand(gdb.Command):
     why trace      re-run with heap tracking to find the bad write
     why guard on   catch a use-after-free or overflow live, before the crash
     why fix        suggest a source change that would stop this crash
+    why cheat      one-screen cheat sheet of the commands worth knowing
     why record on  turn on execution history, before the crash
     why rewind     reverse-execute the recorded run to the bad write (no re-run)
     why tui        browse the crash and the heap in a full-screen view
@@ -1301,6 +1302,50 @@ class WhyFix(gdb.Command):
         print(fix.format_fix(fix.suggest_fix(r)))
 
 
+class WhyCheat(gdb.Command):
+    """why cheat: a one-screen cheat sheet of the commands worth knowing.
+
+    The shortest form of the common GDB commands (the full names keep working),
+    the one-word aliases whydbg adds, and whydbg's own `why ...` commands."""
+
+    def __init__(self):
+        super().__init__("why cheat", gdb.COMMAND_USER)
+
+    def invoke(self, arg, from_tty):
+        def row(cmd, what):
+            return f"   {BOLD}{cmd:<16}{RESET}{DIM}{what}{RESET}"
+        out = [
+            "",
+            f"{CYAN}{BOLD} whydbg cheat sheet {RESET}{DIM}-- short forms; the long GDB commands still work{RESET}",
+            "",
+            f"{BOLD} run & step{RESET}",
+            row("r / run", "start the program"),
+            row("b <loc>", "breakpoint (break); b main, b file.c:20"),
+            row("c / n / s", "continue / next line / step into"),
+            row("fin", "finish the current function (finish)"),
+            row("bt", "backtrace; bt full for locals too"),
+            "",
+            f"{BOLD} inspect{RESET}  {DIM}(whydbg adds the one-word names){RESET}",
+            row("p <expr>", "print a value (print)"),
+            row("regs", "registers  (= info registers, i r)"),
+            row("locals", "locals in this frame  (= info locals)"),
+            row("args", "function arguments  (= info args)"),
+            row("maps", "memory map  (= info proc mappings)"),
+            row("x/8xg <addr>", "dump 8 giant words as hex"),
+            row("disas <fn>", "disassemble (disas main)"),
+            "",
+            f"{BOLD} why -- the crash{RESET}",
+            row("why", "name the bug, from the stopped process"),
+            row("why fix", "suggest the source change that stops it"),
+            row("why is <e>", "reverse-execute to why <e> is what it is"),
+            row("why trace", "re-run with heap tracking + watchpoints"),
+            row("why guard on", "catch a use-after-free / overflow live"),
+            row("why record on", "history on, then `why rewind` after a crash"),
+            row("why cheat", "this sheet; `why` alone lists every subcommand"),
+        ]
+        print("\n".join(out))
+
+
 class WhyRecord(gdb.Command):
     """why record [on|full|btrace|off|status]: turn on execution history.
 
@@ -1331,6 +1376,11 @@ class WhyRecord(gdb.Command):
         extra = " (btrace unavailable here; using software record)" if (
             a == "btrace" and started == "full") else ""
         print(f"whydbg: recording ({started}){extra}. Let it crash, then `why rewind`.")
+        if started == "full":
+            print(f"   {DIM}note: software record replays every instruction, so turning it on "
+                  f"close to the suspect code beats recording a big init loop; a multi-megabyte "
+                  f"memset/memcpy under record is slow and can crash some GDB builds. On x86, "
+                  f"`why record btrace` uses hardware trace and is immune.{RESET}")
 
 
 class WhyRewind(gdb.Command):
@@ -1693,6 +1743,7 @@ def register() -> None:
     WhyTrace()
     WhyGuard()
     WhyFix()
+    WhyCheat()
     WhyRecord()
     WhyRewind()
     WhyWhoWrote()
@@ -1725,12 +1776,22 @@ _ALIASES = {
     "ws": "why struct", "wa": "why ask", "wu": "why tui", "wg": "why graph",
 }
 
+# One-word names for the inspection commands GDB only offers behind `info `.
+# These add to GDB -- `info registers`, `i r` and the rest keep working for
+# anyone who prefers them -- and a name already taken is left alone.
+_GDB_ALIASES = {
+    "regs": "info registers",
+    "locals": "info locals",
+    "args": "info args",
+    "maps": "info proc mappings",
+}
+
 
 def _install_aliases() -> None:
-    for short, full in _ALIASES.items():
+    for short, full in {**_ALIASES, **_GDB_ALIASES}.items():
         try:
             gdb.execute(f"help {short}", to_string=True)
-            continue  # name already exists: do not clobber it
+            continue  # name already exists (GDB/pwndbg/GEF/user): do not clobber it
         except gdb.error:
             pass
         try:

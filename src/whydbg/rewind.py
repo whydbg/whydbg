@@ -64,12 +64,29 @@ def record_on(kind: str = "full") -> str:
     except gdb.error as e:
         if want == "btrace":  # PT missing or not x86: fall back to software record
             gdb.execute("record full", to_string=True)
+            _tame_record()
             want = "full"
         else:
             raise gdb.GdbError(f"whydbg: could not start recording: {e}")
     if want == "full":   # btrace does not single-step, so it needs no guard
+        _tame_record()
         _arm_guards()
     return want
+
+
+def _tame_record() -> None:
+    """Keep software `record full` from hanging a long run. When the history
+    buffer fills, GDB otherwise asks 'Delete the oldest recorded...? (y or n)'
+    -- and in batch/script mode there is no one to answer, so it hangs forever.
+    `stop-at-limit off` makes the buffer circular instead: it silently drops the
+    oldest history and runs on, so `why rewind` keeps the most recent writes,
+    which is what a reverse walk needs. (It cannot help the separate case where
+    recording a multi-megabyte memory loop crashes GDB itself -- an upstream
+    GDB bug; record_on warns about that.)"""
+    try:
+        gdb.execute("set record full stop-at-limit off", to_string=True)
+    except gdb.error:
+        pass
 
 
 def _arm_guards() -> None:
