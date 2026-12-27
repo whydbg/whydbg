@@ -896,6 +896,8 @@ class WhyCommand(gdb.Command):
 
     why            the verdict, instantly (same as `why explain`)
     why trace      re-run with heap tracking to find the bad write
+    why record on  turn on execution history, before the crash
+    why rewind     reverse-execute the recorded run to the bad write (no re-run)
     why tui        browse the crash and the heap in a full-screen view
     why heap, why chunk <addr>, why events, why report, ..."""
 
@@ -1021,6 +1023,61 @@ class WhyTrace(gdb.Command):
             return
         r = analysis.explain_crash(rerun=True)
         print(_hexify(r) if "--json" in flags else analysis.format_report(r))
+
+
+class WhyRecord(gdb.Command):
+    """why record [on|full|btrace|off|status]: turn on execution history.
+
+    With history on before the program crashes, `why rewind` reverse-executes
+    the same run to the exact writes that corrupted memory -- no re-run, and
+    sound on nondeterministic bugs. `full` (the default) is software and works
+    on any architecture; `btrace` uses hardware trace (Intel PT, x86) and is
+    far cheaper. Start it before `run`, e.g. `break main`, `run`, `why record
+    on`, `continue`."""
+
+    def __init__(self):
+        super().__init__("why record", gdb.COMMAND_USER)
+
+    def invoke(self, arg, from_tty):
+        from whydbg import rewind
+        a = (arg.strip() or "on").lower()
+        if a == "status":
+            m = rewind.mode()
+            print(f"whydbg: execution history is {m or 'off'}")
+            return
+        if a == "off":
+            rewind.record_off()
+            print("whydbg: execution history off")
+            return
+        if a not in ("on", "full", "btrace"):
+            raise gdb.GdbError("usage: why record [on|full|btrace|off|status]")
+        started = rewind.record_on("btrace" if a == "btrace" else "full")
+        extra = " (btrace unavailable here; using software record)" if (
+            a == "btrace" and started == "full") else ""
+        print(f"whydbg: recording ({started}){extra}. Let it crash, then `why rewind`.")
+
+
+class WhyRewind(gdb.Command):
+    """why rewind [--json]: reverse-execute the recorded run to the writes that
+    corrupted the crashed memory.
+
+    Needs execution history (`why record on` before the crash). Unlike `why
+    trace`, it does not re-run: it walks the one real run backwards, so it is
+    exact even when the bug is nondeterministic."""
+
+    def __init__(self):
+        super().__init__("why rewind", gdb.COMMAND_USER)
+
+    def invoke(self, arg, from_tty):
+        from whydbg import analysis, rewind
+        flags, _ = _split_flags(arg)
+        if not rewind.active():
+            raise gdb.GdbError(
+                "whydbg: no execution history. Start the program, run `why record on` "
+                "before it crashes, `continue`, then `why rewind`.")
+        r = analysis.explain_crash(rerun=False)
+        res = rewind.rewind(r)
+        print(_hexify(res) if "--json" in flags else rewind.format_rewind(res))
 
 
 class WhyAsk(gdb.Command):
@@ -1334,6 +1391,8 @@ def register() -> None:
     WhyEvents()
     WhyExplain()
     WhyTrace()
+    WhyRecord()
+    WhyRewind()
     WhyWhoWrote()
     WhyAsk()
     WhyFunc()

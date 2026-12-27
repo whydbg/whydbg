@@ -1,0 +1,254 @@
+"""Reverse-execution root cause: walk a recorded run backwards to the exact
+lines that wrote the memory the crash fell over -- no re-run, deterministic,
+and sound on nondeterministic bugs.
+
+`why trace` re-runs the program from the start (and gives up when the second
+run does not crash the same way). When GDB's execution history is on (`why
+record on` before `run`), `why rewind` instead reverse-executes the *same*
+run: it puts a hardware watchpoint on the bytes the crash used and
+reverse-continues to each write, newest first. The result is the real
+timeline of that one run -- where the block was set up, and where it was
+overwritten after being freed -- with no second run to disagree with.
+
+`record full` is software and works on every architecture GDB supports;
+`record btrace` uses hardware trace (Intel PT) where present, far cheaper but
+x86-only. Either feeds the same reverse walk.
+"""
+from __future__ import annotations
+
+from typing import Dict, List, Optional
+
+import gdb  # type: ignore
+
+from whydbg import gdb_plugin as gp
+
+_MAX_WRITES = 16   # per address: a block rarely changes a slot more than this
+_MAX_ADDRS = 3     # distinct suspect addresses to walk
+
+# GDB's software `record full` single-steps every instruction, and it can
+# segfault *itself* while stepping through glibc's abort path (the deep
+# backtrace printer behind "free(): double free detected"). Stopping at the
+# entry to that path keeps GDB alive with the history up to it intact -- which
+# is all rewind needs, because the free and the overwrite happen before it.
+_ABORT_GUARDS = ("malloc_printerr", "__libc_message", "__assert_fail",
+                 "__stack_chk_fail", "abort")
+_GUARD_BPS: list = []
+
+
+def mode() -> str:
+    """'full', 'btrace', or '' when no execution history is active."""
+    try:
+        info = gdb.execute("info record", to_string=True)
+    except gdb.error:
+        return ""
+    if "No record" in info or "not currently active" in info:
+        return ""
+    if "btrace" in info.lower():
+        return "btrace"
+    return "full"
+
+
+def active() -> bool:
+    return bool(mode())
+
+
+def record_on(kind: str = "full") -> str:
+    """Turn on execution history. kind: 'full' (any arch) or 'btrace' (x86 PT).
+    Returns the mode actually started, or raises gdb.GdbError."""
+    if not gp.is_live():
+        raise gdb.GdbError("whydbg: nothing is running yet. Start the program first "
+                           "(`break main`, `run`), then `why record on`, then `continue`.")
+    want = "btrace" if kind == "btrace" else "full"
+    try:
+        gdb.execute(f"record {want}", to_string=True)
+    except gdb.error as e:
+        if want == "btrace":  # PT missing or not x86: fall back to software record
+            gdb.execute("record full", to_string=True)
+            want = "full"
+        else:
+            raise gdb.GdbError(f"whydbg: could not start recording: {e}")
+    if want == "full":   # btrace does not single-step, so it needs no guard
+        _arm_guards()
+    return want
+
+
+def _arm_guards() -> None:
+    """Breakpoint glibc's abort entry points so software record stops before the
+    path that can crash GDB itself."""
+    _disarm_guards()
+    for sym in _ABORT_GUARDS:
+        try:
+            bp = gdb.Breakpoint(sym, internal=True)
+        except gdb.error:
+            continue
+        if bp.pending:   # symbol not in this binary; drop it
+            try:
+                bp.delete()
+            except gdb.error:
+                pass
+            continue
+        _GUARD_BPS.append(bp)
+
+
+def _disarm_guards() -> None:
+    for bp in _GUARD_BPS:
+        try:
+            bp.delete()
+        except gdb.error:
+            pass
+    _GUARD_BPS.clear()
+
+
+def record_off() -> None:
+    _disarm_guards()
+    try:
+        gdb.execute("record stop", to_string=True)
+    except gdb.error:
+        pass
+
+
+def _goto_end() -> None:
+    """Return the session to the crash (the end of history) after a reverse walk."""
+    try:
+        gdb.execute("record goto end", to_string=True)
+    except gdb.error:
+        pass
+
+
+def _loc(f: "gdb.Frame") -> dict:
+    sal = f.find_sal()
+    return {
+        "pc": int(f.pc()),
+        "func": f.name() or gp.pc_label(f.pc()),
+        "file": sal.symtab.filename if sal.symtab else None,
+        "line": sal.line if (sal.symtab and sal.line) else None,
+    }
+
+
+def _frame_now() -> dict:
+    """The writing instruction, plus the nearest user caller when the write is
+    inside libc (memcpy, strcpy, ...), so the report names the user's line."""
+    try:
+        f = gdb.newest_frame()
+    except gdb.error:
+        return {"pc": None, "func": None, "file": None, "line": None, "via": None}
+    here = _loc(f)
+    here["via"] = None
+    if gp.is_system_frame(f):
+        up = f.older()
+        while up is not None and gp.is_system_frame(up):
+            up = up.older()
+        if up is not None:
+            caller = _loc(up)
+            caller["via"] = here["func"]  # e.g. called memcpy
+            return caller
+    return here
+
+
+def _read_qword(addr: int) -> Optional[int]:
+    try:
+        return int(gdb.parse_and_eval(f"*(unsigned long*){addr}"))
+    except (gdb.error, gdb.MemoryError):
+        return None
+
+
+def _walk_one(addr: int) -> List[dict]:
+    """Reverse-continue to every write of the 8 bytes at `addr`, newest first."""
+    addr &= ~7
+    writes: List[dict] = []
+    try:
+        wp = gdb.Breakpoint(f"*(unsigned long*){addr}", type=gdb.BP_WATCHPOINT,
+                            wp_class=gdb.WP_WRITE, internal=True)
+    except gdb.error:
+        return writes
+    try:
+        last_pc = None
+        for _ in range(_MAX_WRITES):
+            before = _read_qword(addr)   # the slot's value just after this write
+            try:
+                # reverse-continue's stop text is not captured by to_string
+                # (like `continue`), so judge the stop by the state afterwards.
+                gdb.execute("reverse-continue", to_string=True)
+            except gdb.error:
+                break
+            after = _read_qword(addr)    # the value before the write existed
+            fr = _frame_now()
+            if fr["pc"] is None or fr["pc"] == last_pc:
+                break  # no progress: ran to the start of recorded history
+            if before is None or after is None or before == after:
+                break  # stopped without crossing a write to this slot: done
+            last_pc = fr["pc"]
+            fr["set_to"] = hex(before)   # what this write stored
+            fr["was"] = hex(after)       # what it held before
+            writes.append(fr)
+    finally:
+        try:
+            wp.delete()
+        except gdb.error:
+            pass
+    return writes
+
+
+def rewind(report: dict) -> dict:
+    """From a crash with execution history on, build the write timeline of the
+    memory the crash used. `report` is analysis.explain_crash(rerun=False)."""
+    res: dict = {"ok": False, "mode": mode(), "addrs": [], "error": None}
+    if not res["mode"]:
+        res["error"] = ("no execution history: run `why record on` before `run` "
+                        "(or `why record btrace` on x86 for a cheaper hardware trace)")
+        return res
+    if not gp.is_live():
+        res["error"] = "the recorded process is gone; rewind needs the live recorded run"
+        return res
+
+    # Addresses the crash fell over, most telling first.
+    cands: List[tuple] = []
+    for sl in report.get("suspect_locations", []):
+        cands.append((sl["addr"] & ~7, sl.get("reason", "")))
+    for p in report.get("pointers", []):
+        v = p.get("value")
+        if v:
+            cands.append((v & ~7, "a pointer the crash used"))
+    seen, picked = set(), []
+    for a, why in cands:
+        if a in seen or _read_qword(a) is None:
+            continue
+        seen.add(a)
+        picked.append((a, why))
+        if len(picked) >= _MAX_ADDRS:
+            break
+
+    try:
+        for a, why in picked:
+            writes = _walk_one(a)
+            _goto_end()  # reset to the crash before the next address
+            if writes:
+                res["addrs"].append({"addr": a, "reason": why, "writes": writes})
+    finally:
+        _goto_end()
+
+    res["ok"] = bool(res["addrs"])
+    if not res["ok"] and res["error"] is None:
+        res["error"] = ("history is on but no write to the suspect memory is in it; "
+                        "the overwrite may predate `why record on` -- record from `main`")
+    return res
+
+
+def format_rewind(res: dict) -> str:
+    C = gp
+    if not res.get("ok"):
+        return f"{C.YELLOW}why rewind:{C.RESET} {res.get('error') or 'nothing to show'}"
+    tag = "hardware trace" if res["mode"] == "btrace" else "recorded run"
+    out = [f"{C.BOLD}Rewind{C.RESET}  the writes to the crashed memory, from the "
+           f"{tag} -- newest first, no re-run"]
+    for blk in res["addrs"]:
+        out.append(f"\n   {C.CYAN}0x{blk['addr']:x}{C.RESET}"
+                   + (f"  {C.DIM}({blk['reason']}){C.RESET}" if blk["reason"] else ""))
+        for w in blk["writes"]:
+            loc = (f"{w['func']} ({w['file']}:{w['line']})"
+                   if w["file"] and w["line"] else
+                   (w["func"] or f"0x{w['pc']:x}"))
+            via = f" {C.DIM}via {w['via']}{C.RESET}" if w.get("via") else ""
+            val = f"  {C.DIM}set to {w['set_to']}{C.RESET}" if w.get("set_to") else ""
+            out.append(f"     {C.MAGENTA}wrote{C.RESET}  {loc}{via}{val}")
+    return "\n".join(out)
