@@ -377,6 +377,126 @@ def _out_of_bounds(r: dict) -> Optional[Tuple[str, List[dict]]]:
     return None
 
 
+# `arr[i]` on the crashing line; captures the array expression and the index.
+_ARR_IDX = re.compile(r"(\*?(?:\w+\s*(?:->|\.)\s*)*\w+)\s*\[\s*([^\[\]]+?)\s*\]")
+# how a struct names the length of a member array, given the member name {m}
+_SIZE_FORMS = ("size{m}", "{m}size", "size_{m}", "{m}_size", "n{m}", "n_{m}",
+               "num{m}", "num_{m}", "{m}_count", "{m}count", "{m}_len", "len{m}",
+               "{m}_num", "{m}_n", "count_{m}", "len_{m}", "cap{m}", "{m}_cap")
+
+
+def _frame_for_crash_line(site: dict) -> "Optional[gdb.Frame]":
+    """The innermost frame whose source line is the crashing line, so a member
+    expression from that line (`f->upvalues`) evaluates in the right scope."""
+    try:
+        f = gdb.newest_frame()
+    except gdb.error:
+        return None
+    while f is not None:
+        try:
+            sal = f.find_sal()
+        except gdb.error:
+            sal = None
+        if sal and sal.symtab and sal.line == site.get("line") and \
+           (not site.get("func") or (f.name() or "") == site["func"]):
+            return f
+        try:
+            f = f.older()
+        except gdb.error:
+            return None
+    return None
+
+
+def _sibling_size(container: str, op: str, member: str) -> Optional[Tuple[str, int]]:
+    """A struct member that names the length of the array member `member`:
+    (name, value). Found by the common `T *arr; int sizearr;` naming."""
+    bases = [member]
+    if member.endswith("s"):
+        bases.append(member[:-1])  # upvalues -> upvalue
+    for b in bases:
+        for form in _SIZE_FORMS:
+            name = form.format(m=b)
+            if name == member:
+                continue
+            try:
+                val = gdb.parse_and_eval(f"({container}){op}{name}")
+                if val.type.strip_typedefs().code != gdb.TYPE_CODE_INT:
+                    continue
+                return name, int(val)
+            except (gdb.error, ValueError, TypeError):
+                continue
+    return None
+
+
+def _loop_bound(frame: "gdb.Frame", site: dict, idx: str) -> Optional[int]:
+    """If `idx` counts up in a `for (idx = 0; idx < BOUND; ...)` on or just above
+    the crashing line, the evaluated BOUND; else None. This is the strong signal
+    that a loop was written to run past the array, NULL pointer or not."""
+    try:
+        src = open(frame.find_sal().symtab.fullname()).read().splitlines()
+    except (gdb.error, OSError, AttributeError):
+        return None
+    pat = re.compile(r"\bfor\s*\(\s*" + re.escape(idx) + r"\s*=\s*0\s*;\s*"
+                     + re.escape(idx) + r"\s*<\s*([^;]+?)\s*;")
+    ln = site["line"]
+    for k in range(ln, max(ln - 4, 0), -1):  # the crash line and up to 3 above
+        if 0 < k <= len(src):
+            mm = pat.search(src[k - 1])
+            if mm:
+                try:
+                    return int(gdb.parse_and_eval(mm.group(1).strip()))
+                except (gdb.error, ValueError, TypeError):
+                    return None
+    return None
+
+
+def _struct_array_oob(r: dict) -> Optional[Tuple[str, List[dict]]]:
+    """`arr[i]` where arr is a struct's array member and the same struct has a
+    size member: out of bounds even with no heap block (the array lives inside
+    an object the allocator never saw as its own chunk, e.g. a Lua Proto).
+    Needs debug info for the member names. Two certain signals:
+      - a `for (i = 0; i < n; ...)` loop whose n exceeds the size member, so the
+        loop overruns the array (this fires even when the array is NULL/size 0);
+      - a live (non-NULL) array indexed outside a positive size."""
+    line = r.get("crash_line")
+    site = r.get("crash_site") or {}
+    if not line or not site.get("line"):
+        return None
+    frame = _frame_for_crash_line(site)
+    if frame is None:
+        return None
+    frame.select()
+    for m in _ARR_IDX.finditer(line):
+        arr_expr, idx_expr = m.group(1).strip(), m.group(2).strip()
+        mm = re.match(r"(.+?)\s*(->|\.)\s*(\w+)$", arr_expr)
+        if not mm:
+            continue
+        container, op, member = mm.group(1).strip(), mm.group(2), mm.group(3)
+        got = _sibling_size(container, op, member)
+        if got is None:
+            continue
+        size_name, size = got
+        if size < 0:
+            continue
+        els = f"{size} element" + ("" if size == 1 else "s")
+        bound = _loop_bound(frame, site, idx_expr)
+        if bound is not None and bound > size:
+            text = (f"out of bounds: the loop runs `{arr_expr}[{idx_expr}]` for "
+                    f"`{idx_expr}` < {bound}, but `{container}{op}{size_name}` = {size} "
+                    f"(the array holds {els}); the count is never checked against the size")
+            return text, []
+        try:
+            idx_v = int(gdb.parse_and_eval(idx_expr))
+            arr_v = int(gdb.parse_and_eval(arr_expr))
+        except (gdb.error, ValueError, TypeError):
+            continue
+        if arr_v != 0 and size > 0 and (idx_v < 0 or idx_v >= size):
+            text = (f"out of bounds: `{arr_expr}[{idx_expr}]` reads index {idx_v}, but "
+                    f"`{container}{op}{size_name}` = {size} (the array holds {els})")
+            return text, []
+    return None
+
+
 def _data_object(addr: int) -> Optional[Tuple[str, int, int]]:
     """(name, start, size) of the global or static data object covering addr."""
     try:
@@ -2296,6 +2416,11 @@ def _verdict(r: dict, h: Optional[heapmod.Heap] = None) -> Tuple[dict, List[dict
             who = f": `{small[0]['name']}` is 0x{small[0]['value']:x}, not a valid pointer"
         else:
             who = ""
+        # a NULL/low pointer can be an array member whose length member proves
+        # the index is out of range (the array was never allocated, size 0)
+        sa = _struct_array_oob(r)
+        if sa:
+            return done("out-of-bounds", sa[0], sa[1])
         return done("null-deref", f"null pointer dereference at {_site(r['crash_site'])}{who}", [])
 
     # J. a pointer far outside the block it came from (bad index or offset)
@@ -2303,6 +2428,9 @@ def _verdict(r: dict, h: Optional[heapmod.Heap] = None) -> Tuple[dict, List[dict
         oob = _out_of_bounds(r)
         if oob:
             return done("out-of-bounds", oob[0], oob[1])
+        sa = _struct_array_oob(r)
+        if sa:
+            return done("out-of-bounds", sa[0], sa[1])
 
     text = f"{r['signal']['name']} at {_site(r['crash_site'])}"
     if r["abort_message"]:
