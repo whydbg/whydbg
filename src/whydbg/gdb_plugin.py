@@ -31,7 +31,7 @@ TRACKER = Tracker()
 # provide $_siginfo, so the stop event is the fallback.
 LAST_SIGNAL: Optional[str] = None
 CRASH_SIGNALS = {"SIGSEGV": 11, "SIGBUS": 7, "SIGABRT": 6, "SIGILL": 4, "SIGFPE": 8}
-HINTS = True
+HINTS = "full"  # auto verdict on crash: "full" report, one "line", or "off"
 _QUIET = 0
 # When set, the return breakpoint of this allocation seq stops the program
 # (used by the re-execution engine to stop right after an allocation).
@@ -548,16 +548,20 @@ def _on_stop(event) -> None:
     LAST_SIGNAL = event.stop_signal if isinstance(event, gdb.SignalEvent) else None
     if ASAN_STOP == STOP_ID:
         LAST_SIGNAL = "ASAN"
-    if _QUIET or not HINTS or not crashed() or integrations.ACTIVE:
+    if _QUIET or HINTS == "off" or not crashed() or integrations.ACTIVE:
         return  # pwndbg/GEF show the verdict in their context panel
-    _print_hint()
+    _print_crash()
 
 
-def _print_hint() -> None:
+def _print_crash() -> None:
     try:
         from whydbg import analysis
-        print(analysis.crash_hint())
-    except Exception as e:  # never break the user's session over a hint
+        if HINTS == "line":
+            print(analysis.crash_hint())
+            return
+        r = analysis.explain_crash(rerun=False)
+        print("\n" + analysis.format_report(r))
+    except Exception as e:  # never break the user's session over the auto verdict
         print(f"whydbg: {e}")
 
 
@@ -1222,15 +1226,25 @@ class WhyTui(gdb.Command):
 
 
 class WhyHints(gdb.Command):
-    """why hints [on|off]: print a one-line verdict when the program crashes."""
+    """why hints [full|line|off]: what whydbg prints by itself when the program crashes.
+
+    full (default) prints the whole verdict, line prints a one-line summary, off
+    prints nothing (type `why` yourself). With pwndbg or GEF loaded the verdict
+    shows in their context panel instead, and this setting is not used."""
 
     def __init__(self):
         super().__init__("why hints", gdb.COMMAND_USER)
 
     def invoke(self, arg, from_tty):
         global HINTS
-        HINTS = arg.strip() != "off"
-        print(f"whydbg: crash hints {'on' if HINTS else 'off'}")
+        a = arg.strip().lower()
+        if a in ("", "on", "full"):
+            HINTS = "full"
+        elif a in ("line", "off"):
+            HINTS = a
+        else:
+            raise gdb.GdbError("usage: why hints [full|line|off]")
+        print(f"whydbg: auto verdict on crash = {HINTS}")
 
 
 def _on_new_objfile(_event=None) -> None:

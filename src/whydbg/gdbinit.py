@@ -16,7 +16,8 @@ from whydbg import __version__  # noqa: E402
 from whydbg import gdb_plugin  # noqa: E402
 
 gdb_plugin.register()
-print(f"whydbg {__version__} loaded: when the program crashes, `why` tells you why")
+print(f"whydbg {__version__} loaded: it names the bug when your program crashes "
+      f"(`why` for more · `why hints line|off` to quiet it)")
 
 from whydbg import integrations  # noqa: E402
 
