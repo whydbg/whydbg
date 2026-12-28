@@ -15,6 +15,7 @@ checked with `why trace` unless they set "mode": "explain" (the instant `why`).
 
 import json
 import os
+import platform
 import shlex
 import subprocess
 import sys
@@ -28,6 +29,42 @@ CFLAGS = os.environ.get("WHYDBG_REALBUGS_CFLAGS", "-g -O0 -fno-omit-frame-pointe
 if os.environ.get("WHYDBG_REALBUGS_CFLAGS"):  # separate tree per flag set
     B += "-" + "".join(c for c in CFLAGS if c.isalnum())
 
+# Which crash a bug produces, and which function the overflow lands in, depends
+# on the C library, the architecture ABI and the optimiser. A case may carry an
+# `overrides` table keyed by a token found in this profile; the longest matching
+# key wins, so "x86_64-O2" overrides "x86_64" overrides the base.
+PROFILE = f"{platform.machine()}-{'O2' if '-O2' in CFLAGS else 'O0'}"
+
+
+def resolve(case: dict) -> dict:
+    c = dict(case)
+    for key in sorted(case.get("overrides", {}), key=len):
+        if key in PROFILE:
+            c.update(case["overrides"][key])
+    return c
+
+
+# Per-profile expectations for the Lua cases whose crash is not the same on every
+# ABI/optimiser. The overflow lands in a different function per architecture, and
+# -O2 turns some optimised-out bounds checks into a plain null dereference.
+_LUA_OVER = {
+    # the vararg overflow corrupts a different block first per ABI
+    "5.2.2-1": {"aarch64": {"facts": ["adjust_varargs"]},
+                "x86_64": {"facts": ["newupvalue"]}},
+    # -O2 drops the dead bounds check, so the bad index reads a NULL upvalue table
+    "5.4.4-11": {"O2": {"kind": "null-deref", "facts": ["loadDebug"]}},
+    "5.4.3-11": {"aarch64-O2": {"miss": "under -O2 the optimised-out bounds check "
+                                        "surfaces as a null-deref at getobjname"}},
+    # x86-64 shows the dynamic null-deref; the type confusion needs `why ask`
+    "5.4.3-9": {"x86_64": {"miss": "x86-64 crashes at the dynamic null-deref in "
+                                   "currentpc; the type confusion root needs `why ask`"}},
+    # the over-long chunk crashes cleanly only on aarch64 -O0; elsewhere it either
+    # faults without an out-of-bounds signature or does not crash
+    "5.2.3-3": {"x86_64": {"miss": "x86-64 faults inside luaX_token2str with no "
+                                   "out-of-bounds signature"},
+                "O2": {"miss": "the over-long chunk does not crash under -O2"}},
+}
+
 CASES = [
     {
         "name": "CVE-2021-3156 (sudo 'Baron Samedit')",
@@ -38,7 +75,10 @@ CASES = [
                  " >/dev/null && make -s -j$(nproc) >/dev/null 2>&1 && make -s install >/dev/null 2>&1",
         "prepare": "mkdir -p /tmp/whydbg-sudo && echo 'root ALL=(ALL) ALL' > /tmp/whydbg-sudo/sudoers"
                    " && chmod 440 /tmp/whydbg-sudo/sudoers && chown root:root /tmp/whydbg-sudo/sudoers",
-        "argv": ["inst/bin/sudoedit", "-s", "\\", "A" * 200],
+        # a long argument overruns the 200-odd-byte user_args block far enough to
+        # corrupt the top chunk every time, so the crash does not depend on the heap
+        # layout (a short overrun reaches the top chunk only on some ASLR layouts)
+        "argv": ["inst/bin/sudoedit", "-s", "\\", "A" * 8192],
         "kind": "heap-overflow",
         "facts": ["sudoers.c:974", "sudoers.c:960"],  # the copy loop, the user_args malloc
     },
@@ -65,6 +105,9 @@ CASES = [
         # the instant verdict already names the freed function table
         "mode": "explain",
         "facts": ["FT", "jsrun.c:1378", "tcache"],
+        # -O2 drops the `FT` type-table symbol from the frame, but still points
+        # `pc` into the freed function block
+        "overrides": {"O2": {"facts": ["jsrun.c:1378", "tcache"]}},
     },
     {
         "name": "CVE-2014-6277 (bash, Shellshock follow-up)",
@@ -86,6 +129,7 @@ CASES = [
             "poc": os.path.join(ROOT, "examples/realbugs/lua", bug + ".lua"),
             "argv": ["src/lua", os.path.join(ROOT, "examples/realbugs/lua", bug + ".lua")],
             "kind": kind, "facts": facts, **({"miss": miss} if miss else {}),
+            **({"overrides": _LUA_OVER[bug]} if bug in _LUA_OVER else {}),
         }
         for bug, title, kind, facts, miss in [
             ("5.2.1-1", "patterns can overflow the C stack", "stack-exhaustion", ["lstrlib.c"], None),
@@ -155,9 +199,10 @@ def explain(src: str, argv: list, env: dict = None, mode: str = "trace") -> dict
 def main() -> int:
     only = sys.argv[1:]
     ok = missed = failed = 0
-    for case in CASES:
-        if only and not any(o.lower() in case["name"].lower() for o in only):
+    for raw in CASES:
+        if only and not any(o.lower() in raw["name"].lower() for o in only):
             continue
+        case = resolve(raw)
         t = time.time()
         try:
             src = fetch(case)
