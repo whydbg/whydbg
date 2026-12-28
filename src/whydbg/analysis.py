@@ -1057,6 +1057,25 @@ def _back_insns(addr: int, n: int) -> List[Tuple[int, str]]:
     return out
 
 
+def _insns_ending_at(end: int, span: int = 64) -> List[Tuple[int, str]]:
+    """The run of instructions that ends exactly at `end`, decoded forwards.
+
+    Forward decoding is reliable on x86 (variable length), unlike walking
+    backwards: it picks the longest window start that lands cleanly on `end`."""
+    for start in range(max(0, end - span), end):
+        insns, a = [], start
+        while a < end:
+            got = _insn(a)
+            if not got or got[0] <= 0 or "(bad)" in got[1]:
+                insns = None
+                break
+            insns.append((a, got[1]))
+            a += got[0]
+        if insns is not None and a == end:
+            return insns
+    return []
+
+
 def _slot_from_load(call_site: int, call_asm: str) -> Optional[int]:
     """Follow the called register back to the load that filled it.
 
@@ -1091,10 +1110,14 @@ def _slot_from_load(call_site: int, call_asm: str) -> Optional[int]:
         return None
     m = re.search(r"call\s+\*%(\w+)", call_asm)
     if m:
-        for _, asm in _back_insns(call_site, 6):
-            if re.search(rf"mov\s+.*,%{m.group(1)}\b", asm):
-                c = re.search(r"#\s*(0x[0-9a-f]+)", asm)
-                return int(c.group(1), 16) if c else None
+        reg = m.group(1)
+        for _, asm in reversed(_insns_ending_at(call_site)):  # nearest load first
+            if re.search(rf"mov\s+.*,%{reg}\b", asm):
+                c = re.search(r"#\s*(0x[0-9a-f]+)", asm)  # rip-relative: GDB's slot comment
+                if c:
+                    return int(c.group(1), 16)
+                a = re.match(rf"mov\s+(0x[0-9a-f]+),%{reg}\b", asm.strip())  # absolute operand
+                return int(a.group(1), 16) if a else None
     return None
 
 

@@ -14,6 +14,7 @@ on that system against that libc (patchelf sets the loader and rpath).
 import glob
 import json
 import os
+import platform
 import re
 import subprocess
 import sys
@@ -94,10 +95,14 @@ def main() -> int:
         asan = re.search(r"^//\s*asan:\s*(\S+)", head, re.M)
         if ASAN:
             want = asan.group(1) if asan else m.group(1)
-        # `// glibc-2.23: <kind>` (or `skip`): what an old glibc release does differently
+        # `// glibc-2.23: <kind>` (or `skip`): what an old glibc release does
+        # differently. A `// glibc-2.27-aarch64:` form overrides it on one
+        # architecture only, for bugs whose crash differs by allocator and ABI.
         if GLIBC:
             ver = os.path.basename(os.path.normpath(GLIBC))
-            g = re.search(rf"^//\s*glibc-{re.escape(ver)}:\s*(\S+)", head, re.M)
+            arch = platform.machine()
+            g = (re.search(rf"^//\s*glibc-{re.escape(ver)}-{re.escape(arch)}:\s*(\S+)", head, re.M)
+                 or re.search(rf"^//\s*glibc-{re.escape(ver)}:\s*(\S+)", head, re.M))
             if g and g.group(1) == "skip":
                 print(f"skip  {os.path.basename(src):<20} (glibc {ver})")
                 continue
