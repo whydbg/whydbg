@@ -969,29 +969,49 @@ def _insn_before(addr: int, prefer: str = "") -> Optional[Tuple[int, str]]:
 
 
 def indirect_call() -> Optional[dict]:
-    """When the program counter is wild, find the call that jumped there and the
-    memory slot the function pointer was loaded from (`call *0x...(%rip)`)."""
+    """A call/jump through a corrupted function pointer. Normally the program
+    counter is wild (the jump landed on a non-code address). On x86-64 a call to
+    a non-canonical address faults on the `call *...` / `jmp *...` instruction
+    itself, so pc is still that (readable) instruction and the bad target is its
+    operand. Returns the call site, the operand, the wild target, and the memory
+    slot the pointer was loaded from (`call *0x...(%rip)`)."""
     pc = int(gdb.parse_and_eval("$pc")) & MASK64
-    if readable(pc):
-        return None
     arch = gdb.selected_frame().architecture().name()
+    aarch = "aarch64" in arch
+    insn = _insn_text(pc) if readable(pc) else ""
+    in_place = (not aarch) and bool(re.match(r"(call|jmp)\s+\*", insn))
+    if readable(pc) and not in_place:
+        return None
     try:
-        if "aarch64" in arch:
-            ret = int(gdb.parse_and_eval("$x30")) & MASK64
+        if in_place:
+            site, asm = pc, insn
+            target = None
+            m = re.fullmatch(r"(?:call|jmp)\s+\*%(\w+)", asm)  # call *%rax
+            if m:
+                target = int(gdb.parse_and_eval(f"${m.group(1)}")) & MASK64
         else:
-            ret = struct.unpack("<Q", gp._read(int(gdb.parse_and_eval("$sp")) & MASK64, 8))[0]
+            if aarch:
+                ret = int(gdb.parse_and_eval("$x30")) & MASK64
+            else:
+                ret = struct.unpack("<Q", gp._read(int(gdb.parse_and_eval("$sp")) & MASK64, 8))[0]
+            if not readable(ret):
+                return None
+            before = _insn_before(ret, prefer=r"\b(call|blr|br)\b")
+            if not before or not re.search(r"\b(call|blr|br)\b", before[1]):
+                return None
+            site, asm = before
+            target = pc  # the wild pc is the target
     except Exception:
         return None
-    if not readable(ret):
-        return None
-    before = _insn_before(ret, prefer=r"\b(call|blr|br)\b")
-    if not before or not re.search(r"\b(call|blr|br)\b", before[1]):
-        return None
-    site, asm = before
-    out = {"call_site": site, "insn": asm, "slot": None}
-    m = re.search(r"#\s*(0x[0-9a-f]+)", asm)  # rip-relative: GDB prints the target
+    out = {"call_site": site, "insn": asm, "slot": None, "target": target}
+    m = re.search(r"#\s*(0x[0-9a-f]+)", asm)  # rip-relative: GDB prints the slot address
     if m:
         out["slot"] = int(m.group(1), 16)
+        if target is None:
+            try:
+                target = out["target"] = struct.unpack("<Q", gp._read(out["slot"], 8))[0] & MASK64
+            except Exception:
+                pass
     else:  # call *0x10(%rax) / call QWORD PTR [rax+0x10]: try current register values
         m = re.search(r"\*(-?0x[0-9a-f]+)?\(%(\w+)\)", asm) or \
             re.search(r"\[(\w+)(?:\s*([+-])\s*(0x[0-9a-f]+))?\]", asm)
@@ -1005,16 +1025,23 @@ def indirect_call() -> Optional[dict]:
                 slot = base + (off if m.group(2) != "-" else -off)
             else:
                 slot = None
-            if slot is not None and struct.unpack("<Q", gp._read(slot, 8))[0] & MASK64 == pc:
-                out["slot"] = slot
+            if slot is not None:
+                held = struct.unpack("<Q", gp._read(slot, 8))[0] & MASK64
+                if target is None:
+                    target = out["target"] = held
+                if held == target:
+                    out["slot"] = slot
         except Exception:
             pass
-    if out["slot"] is None:  # register call (blr x1, call *%rax): where was it loaded from?
+    if out["slot"] is None and target is not None:  # register call: where was it loaded from?
         out["slot"] = _slot_from_load(site, asm)
-    if out["slot"] is None:  # last resort: the only place in .data/.bss holding the value
-        hits = find_in_data(pc)
+    if out["slot"] is None and target is not None:  # last resort: only .data/.bss slot holding it
+        hits = find_in_data(target)
         if len(hits) == 1:
             out["slot"] = hits[0]
+    # an in-place fault is a hijack only if the operand is really non-executable
+    if in_place and (out["target"] is None or readable(out["target"])):
+        return None
     return out
 
 
@@ -1886,18 +1913,34 @@ def explain_crash(rerun: bool = True) -> dict:
 
 # ------------------------------------------------------------ exploitation
 
+def _insn_text(pc: int) -> str:
+    """The disassembly of the instruction at pc (mnemonic and operands)."""
+    try:
+        out = gdb.execute(f"x/i {pc:#x}", to_string=True)
+    except gdb.error:
+        return ""
+    return out.split(":", 1)[-1].strip().lstrip("=> ").strip()
+
+
 def return_hijack(sig: dict, r: dict) -> Optional[dict]:
     """The program counter is not code and came from a `ret`: the link register
-    (aarch64) or the qword just popped (x86-64) holds it."""
+    (aarch64) or the qword just popped (x86-64) holds it.
+
+    On x86-64 a `ret` to a non-canonical address faults on the `ret` itself, so
+    pc is still the (readable) ret instruction and the bad target is the qword it
+    was about to load, already popped to [sp-8]."""
     if sig.get("signo") not in (4, 7, 11):
         return None
     pc = r["pc"]
     arch = gdb.selected_frame().architecture().name()
-    if readable(pc) and not ("aarch64" in arch and pc % 4):
+    aarch = "aarch64" in arch
+    ret_in_place = (not aarch) and readable(pc) and bool(
+        re.match(r"ret[q]?\b", _insn_text(pc)))
+    if readable(pc) and not (aarch and pc % 4) and not ret_in_place:
         return None
     try:
         sp = int(gdb.parse_and_eval("$sp")) & MASK64
-        if "aarch64" in arch:
+        if aarch:
             value = int(gdb.parse_and_eval("$x30")) & MASK64
             if value & MASK56 != pc & MASK56:  # TBI: the top byte is dropped from pc
                 return None
@@ -1910,7 +1953,10 @@ def return_hijack(sig: dict, r: dict) -> Optional[dict]:
         else:
             slot = sp - 8
             value = struct.unpack("<Q", gp._read(slot, 8))[0]
-            if value != pc:
+            if ret_in_place:
+                if readable(value):  # the popped target is executable: not a hijack
+                    return None
+            elif value != pc:
                 return None
     except (gdb.error, gdb.MemoryError, struct.error):
         return None
@@ -2422,7 +2468,7 @@ def _verdict(r: dict, h: Optional[heapmod.Heap] = None) -> Tuple[dict, List[dict
         slot = call["slot"]
         mine = [w for w in writes if w["addr"] == slot & ~7]
         where = section_of(slot) or "memory"
-        pc = r["pc"]
+        pc = call.get("target") or r["pc"]  # the wild value, not the faulting call insn
         text = (f"the program called a function pointer at 0x{slot:x} ({where}) from "
                 f"0x{call['call_site']:x}, but it held 0x{pc:x}")
         steps = []
@@ -2744,22 +2790,32 @@ def _verdict_from_memory(r: dict, h: heapmod.Heap) -> Optional[dict]:
         return {"kind": "double-free",
                 "text": f"double free: {site} frees {what} a second time{where}; glibc aborted: \"{msg}\"."
                         + live_hint}
-    if "invalid pointer" in msg:
+    # glibc rejects a free() whose pointer is not a valid heap chunk. The exact
+    # wording depends on which internal check tripped and on the build: a stack
+    # address is "free(): invalid pointer" on one platform but "double free or
+    # corruption (out)" on another, so decide from the freed pointer, not the words.
+    free_corruption = ("invalid pointer" in msg or "corruption (out)" in msg
+                       or "corruption (!prev)" in msg or "invalid size" in msg
+                       or "invalid next size" in msg)
+    if free_corruption:
         fo = _freed_operand(r)
-        what = "the pointer"
+        what, bad = "the pointer is not a block malloc returned", True
         if fo:
             expr, v = fo
             sp = int(gdb.parse_and_eval("$sp")) & MASK64
             inside = _data_owner(h, v)
             if abs(v - sp) < (8 << 20):
                 what = f"`{expr}` = 0x{v:x} is a stack address, not heap memory"
-            elif inside is not None and v != inside.user:
+            elif inside is not None and v == inside.user:
+                bad = False  # a valid chunk head: this corruption is a different bug
+            elif inside is not None:
                 what = (f"`{expr}` = 0x{v:x} is {v - inside.user} bytes into the block at "
                         f"0x{inside.user:x} (free needs 0x{inside.user:x})")
             else:
                 what = f"`{expr}` = 0x{v:x} is not an address malloc returned"
-        return {"kind": "invalid-free",
-                "text": f"invalid free at {site}: {what}; glibc aborted: \"{msg}\"."}
+        if bad:
+            return {"kind": "invalid-free",
+                    "text": f"invalid free at {site}: {what}; glibc aborted: \"{msg}\"."}
     # A pointer the crash used points into a chunk that is free now
     for p, held in _used_pointers(r):
         c = _free_chunk(h, p["value"])
