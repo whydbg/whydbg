@@ -27,7 +27,7 @@ _BANNER = r"""           __              ____
              /____/            /____/"""
 _C = gdb_plugin
 print(f"{_C.RED}{_C.BOLD}{_BANNER}{_C.RESET}")
-print(f"{_C.DIM}v{__version__} - it names the bug when your program crashes. "
+print(f"{_C.DIM}whydbg v{__version__} - it names the bug when your program crashes. "
       f"`why` for more, `why hints line|off` to quiet it.{_C.RESET}")
 
 from whydbg import integrations  # noqa: E402
