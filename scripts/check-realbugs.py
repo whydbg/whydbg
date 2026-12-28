@@ -75,10 +75,12 @@ CASES = [
                  " >/dev/null && make -s -j$(nproc) >/dev/null 2>&1 && make -s install >/dev/null 2>&1",
         "prepare": "mkdir -p /tmp/whydbg-sudo && echo 'root ALL=(ALL) ALL' > /tmp/whydbg-sudo/sudoers"
                    " && chmod 440 /tmp/whydbg-sudo/sudoers && chown root:root /tmp/whydbg-sudo/sudoers",
-        # a long argument overruns the 200-odd-byte user_args block far enough to
-        # corrupt the top chunk every time, so the crash does not depend on the heap
-        # layout (a short overrun reaches the top chunk only on some ASLR layouts)
-        "argv": ["inst/bin/sudoedit", "-s", "\\", "A" * 8192],
+        # a 64 KiB argument overruns the 200-odd-byte user_args block clear past the
+        # end of the mapped heap, so the copy faults in set_cmnd itself (a SIGSEGV on
+        # the write) instead of corrupting a chunk that some later malloc trips over
+        # -- the latter depends on the heap layout and did not reproduce under heap
+        # tracking on the CI runners. 64 KiB stays under the single-argument limit.
+        "argv": ["inst/bin/sudoedit", "-s", "\\", "A" * 65536],
         "kind": "heap-overflow",
         "facts": ["sudoers.c:974", "sudoers.c:960"],  # the copy loop, the user_args malloc
     },
