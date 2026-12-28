@@ -2507,6 +2507,29 @@ def _verdict(r: dict, h: Optional[heapmod.Heap] = None) -> Tuple[dict, List[dict
     fill = next((b for b in r["bad_values"] if b["value"] & 0xFFFFFFFFFFFF == 0xBEBEBEBEBEBE), None)
     if fill is None and (r["signal"].get("fault_addr") or 0) & 0xFFFFFFFFFFFF == 0xBEBEBEBEBEBE:
         fill = {"value": r["signal"]["fault_addr"], "source": "fault address"}
+    if fill is None:
+        # x86-64 dereferencing 0xbebe... (non-canonical) faults with si_addr 0, so
+        # the fill shows only in the register the access went through, not the fault
+        # address. 0xbebebebebebe is a 48-bit pattern: a register match is decisive.
+        for cand in ([r.get("null_operand")] if r.get("null_operand") else []) + r["pointers"]:
+            if (cand.get("value") or 0) & 0xFFFFFFFFFFFF == 0xBEBEBEBEBEBE:
+                nm = cand.get("name") or cand.get("expr")
+                fill = {"value": cand["value"], "source": f"`{nm}`" if nm else "a pointer"}
+                break
+    if fill is None and r["signal"].get("signo") in (7, 11):
+        try:
+            frame = gdb.newest_frame()
+            for reg in ("rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp",
+                        "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"):
+                try:
+                    rv = int(frame.read_register(reg)) & MASK64
+                except (gdb.error, ValueError):
+                    continue
+                if rv & 0xFFFFFFFFFFFF == 0xBEBEBEBEBEBE:
+                    fill = {"value": rv, "source": "a register"}
+                    break
+        except gdb.error:
+            pass
     if fill is not None:
         held = [p for p in r["pointers"] if p["value"] & 0xFFFFFFFFFFFF == 0xBEBEBEBEBEBE]
         what = f"`{held[0]['name']}`" if held else f"the {fill['source']}"

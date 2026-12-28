@@ -7,6 +7,10 @@
 # Needs docker, gdb, gcc and patchelf. Usage: scripts/check-glibc.sh [ubuntu tags...]
 set -eu
 cd "$(dirname "$0")/.."
+# Create build/ now, as this user: the docker steps below run as root and would
+# otherwise leave build/ root-owned, so check-examples.py could not create
+# build/glibc-run (nor check-ctf.py build/heapnote-run) inside it.
+mkdir -p build
 tags=${*:-"16.04 18.04 20.04 22.04"}
 fail=0
 for t in $tags; do
