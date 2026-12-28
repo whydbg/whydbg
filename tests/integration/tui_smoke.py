@@ -27,6 +27,7 @@ def main() -> int:
     if pid == 0:
         os.environ.update(TERM="xterm-256color", LINES=str(ROWS), COLUMNS=str(COLS))
         os.execvp("gdb", ["gdb", "-q", "-nx", "-ex", "set confirm off",
+                          "-ex", "set pagination off",  # the auto-verdict must not block on a pager
                           "-ex", "set debuginfod enabled off",
                           "-x", "src/whydbg/gdbinit.py", "-ex", "why track on",
                           "-ex", "run", "-ex", "why tui --trace", "build/uaf-tui"])
@@ -80,7 +81,8 @@ def explore(program: str, keys) -> int:
     pid, fd = pty.fork()
     if pid == 0:
         os.environ.update(TERM="xterm-256color")
-        os.execvp("gdb", ["gdb", "-q", "-nx", "-ex", "set confirm off", "-x", "src/whydbg/gdbinit.py",
+        os.execvp("gdb", ["gdb", "-q", "-nx", "-ex", "set confirm off", "-ex", "set pagination off",
+                          "-x", "src/whydbg/gdbinit.py",
                           "-ex", "run", "-ex", "why tui --trace", program])
     import fcntl, struct, termios
     fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", ROWS, COLS, 0, 0))
