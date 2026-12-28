@@ -53,6 +53,33 @@ behind an explicit command, never in the default `why`.
 Supported target: Linux, glibc, x86-64 and aarch64, C/C++. Pure Python on GDB's
 own API, no third-party runtime dependencies.
 
+## Branches and releases
+
+Two long-lived branches:
+
+- **`main`** — stable. Every commit is a known-good state. Releases are tagged
+  here as `vX.Y.Z`. Do not commit to it directly; it only receives merges from
+  `develop` (releases) and `hotfix/*`.
+- **`develop`** — integration. Day-to-day work lands here first.
+
+Short-lived branches, cut from `develop` and merged back by PR:
+
+- `feat/<slug>` — a new command or capability.
+- `fix/<slug>` — a wrong verdict or a bug.
+- `docs/<slug>` — README, docs, GIFs.
+- `chore/<slug>` — tooling, CI, refactors.
+
+An urgent fix for a released bug is a `hotfix/<slug>` cut from `main`, merged to
+both `main` and `develop`.
+
+Versioning is [SemVer](https://semver.org). The single source of truth is
+`__version__` in `src/whydbg/__init__.py`. To release: bump it on `develop`,
+merge `develop` into `main`, then tag:
+
+```sh
+git tag -a v0.1.0 -m 'whydbg 0.1.0' && git push origin v0.1.0
+```
+
 ## Pull requests
 
 - One change per PR; describe what crash or case it improves.
