@@ -1148,7 +1148,10 @@ class WhyChunk(gdb.Command):
         expr = re.sub(r"(^|\s)--json(\s|$)", " ", arg).strip()
         if not expr:
             raise gdb.GdbError("usage: why chunk <expr> [--json]")
-        cmd_chunk(expr, as_json)
+        try:
+            cmd_chunk(expr, as_json)
+        except gdb.error as e:
+            raise gdb.GdbError(str(e))
 
 
 class WhyEvents(gdb.Command):
@@ -1158,7 +1161,12 @@ class WhyEvents(gdb.Command):
         super().__init__("why events", gdb.COMMAND_USER)
 
     def invoke(self, arg, from_tty):
-        cmd_events(int(arg) if arg.strip() else 20)
+        arg = arg.strip()
+        try:
+            n = int(arg) if arg else 20
+        except ValueError:
+            raise gdb.GdbError(f"why events: expected a count, got `{arg}`")
+        cmd_events(n)
 
 
 def _split_flags(arg: str):
@@ -1553,7 +1561,10 @@ class WhyTaint(gdb.Command):
 
     def invoke(self, arg, from_tty):
         from whydbg import taint
-        taint.run(arg)
+        try:
+            taint.run(arg)
+        except gdb.error as e:
+            raise gdb.GdbError(str(e))
 
 
 class WhyWhoWrote(gdb.Command):
@@ -1567,7 +1578,10 @@ class WhyWhoWrote(gdb.Command):
         flags, rest = _split_flags(arg)
         if not rest:
             raise gdb.GdbError("usage: why who-wrote <expr> [--json]")
-        addr = int(gdb.parse_and_eval(" ".join(rest))) & 0xFFFFFFFFFFFFFFFF
+        try:
+            addr = int(gdb.parse_and_eval(" ".join(rest))) & 0xFFFFFFFFFFFFFFFF
+        except gdb.error as e:
+            raise gdb.GdbError(str(e))
         r = analysis.who_wrote(addr)
         if "--json" in flags:
             print(_hexify(r))
@@ -1622,10 +1636,17 @@ class WhyGraph(gdb.Command):
         depth = 3
         for f in flags:
             if f.startswith("--depth="):
-                depth = int(f.split("=", 1)[1])
+                val = f.split("=", 1)[1]
+                try:
+                    depth = int(val)
+                except ValueError:
+                    raise gdb.GdbError(f"why graph: --depth= expects a number, got `{val}`")
         if not rest:
             raise gdb.GdbError("usage: why graph <expr> [--json] [--depth=N]")
-        g = analysis.object_graph(" ".join(rest), depth=depth)
+        try:
+            g = analysis.object_graph(" ".join(rest), depth=depth)
+        except gdb.error as e:
+            raise gdb.GdbError(str(e))
         if "--json" in flags:
             print(_hexify(g))
             return

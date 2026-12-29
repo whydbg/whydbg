@@ -144,6 +144,18 @@ def in_allocator(frames: List["gdb.Frame"]) -> bool:
     return False
 
 
+def in_free_path(frames: List["gdb.Frame"]) -> bool:
+    """True when the crash is inside glibc's free (or C++ operator delete),
+    before any user frame: freeing a pointer, not allocating one."""
+    for f in frames[:8]:
+        name = f.name() or ""
+        if "free" in name.lower() or name == "arena_for_chunk" or name.startswith("operator delete"):
+            return True
+        if is_user(f):
+            return False
+    return False
+
+
 # ------------------------------------------------------------ process state
 
 def signal_info() -> dict:
@@ -379,6 +391,34 @@ def _out_of_bounds(r: dict) -> Optional[Tuple[str, List[dict]]]:
     def owner(addr: int) -> Optional[Allocation]:
         live = [a for a in allocs if a.contains(addr)]
         return (live or [None])[-1]
+
+    # 0. a valid base pointer carried out of range by a large index: the fault
+    #    address is exactly base + index*element for an integer seen on the line.
+    #    This needs no heap tracking, so it names an indexed OOB in the instant
+    #    verdict (`a[i]` with a huge or negative `i`), not just under `why trace`.
+    if fa is not None:
+        for p in r["pointers"]:
+            if not p["used_at_crash"] or p["value"] < 0x10000:
+                continue
+            base = p["value"]
+            if abs(fa - base) < 0x1000:
+                continue  # a near miss is an overflow, named by the block logic below
+            for iv in r.get("int_values") or []:
+                v = iv["value"]
+                if abs(v) < 2:
+                    continue
+                for k in (1, 2, 4, 8, 16, 24, 32, 48, 64):
+                    if (base + v * k) & MASK64 != fa:
+                        continue
+                    d = abs(fa - base)
+                    side = "before" if fa < base else "past the end of"
+                    a = owner(base)
+                    if a is not None:
+                        site = _site(a.alloc.frames[0].to_dict()) if a.alloc.frames else "an unknown site"
+                        return (f"`{p['name']}` indexed with `{iv['name']}` = {v} reaches {d:#x} bytes "
+                                f"{side} the {a.size}-byte block allocated at {site}"), _alloc_steps([a])
+                    return (f"`{p['name']}` (0x{base:x}) indexed with `{iv['name']}` = {v} reaches "
+                            f"0x{fa:x}, {d:#x} bytes {'before' if fa < base else 'past'} it"), []
 
     for p in r["pointers"]:
         if not p["used_at_crash"] or p.get("status") != "untracked" or p["value"] < 0x10000:
@@ -1185,7 +1225,10 @@ def null_operand(f: "gdb.Frame", fa: Optional[int]) -> Optional[dict]:
                     val = int(v) & MASK64
                 except (gdb.error, RuntimeError):
                     continue
-                if val <= fa < val + 0x1000:
+                # a null (or near-null) base plus a field/array offset: the offset
+                # can be a whole page or more for a big struct or index, so allow the
+                # offset up to the outer 64 KiB null window, not just one page
+                if val <= fa < val + 0x10000:
                     index = None
                     if d.group(0) == "[":
                         inner = re.match(r"\[([^\[\]]*)\]", expr[d.start():])
@@ -1215,7 +1258,7 @@ def null_operand(f: "gdb.Frame", fa: Optional[int]) -> Optional[dict]:
                     val = int(v) & MASK64
                 except (gdb.error, RuntimeError):
                     continue
-                if val <= fa < val + 0x1000:
+                if val <= fa < val + 0x10000:
                     found = {"expr": expr, "value": val, "index": None, "passed": True}
                     if val == 0:
                         break
@@ -1231,6 +1274,64 @@ def null_operand(f: "gdb.Frame", fa: Optional[int]) -> Optional[dict]:
             except gdb.error:
                 pass
     return found
+
+
+def indexed_oob(f: "gdb.Frame", fa: Optional[int]) -> Optional[dict]:
+    """A valid base pointer or array indexed out of range on the crash line:
+    `a[i]` or `p->buf[i]` whose element address is the fault address but lands
+    far from the base. Source-driven, so it names the step even when the index
+    is a literal the registers do not keep, and it needs no heap tracking."""
+    if fa is None or fa < 0x10000:
+        return None
+    line = source_line(f)
+    if not line:
+        return None
+    try:
+        old = gdb.selected_frame()
+    except gdb.error:
+        old = None
+    try:
+        f.select()
+        for m in _EXPR.finditer(line.split("//")[0]):
+            expr = m.group(0).strip()
+            if "[" not in expr and "->" not in expr and "." not in expr:
+                continue
+            try:
+                if (int(gdb.parse_and_eval(f"&({expr})")) & MASK64) != fa:
+                    continue
+            except (gdb.error, RuntimeError):
+                continue
+            cut = max(expr.rfind("["), expr.rfind("->"), expr.rfind("."))
+            base = expr[:cut].strip()
+            try:
+                bv = gdb.parse_and_eval(base)
+                bt = bv.type.strip_typedefs()
+                if bt.code == gdb.TYPE_CODE_ARRAY:
+                    bval = int(bv.address) & MASK64
+                elif bt.code == gdb.TYPE_CODE_PTR:
+                    bval = int(bv) & MASK64
+                else:
+                    continue
+            except (gdb.error, RuntimeError):
+                continue
+            if bval == 0 or abs(fa - bval) < 0x1000:
+                continue  # null, or a near miss the null/overflow logic owns
+            index = None
+            mi = re.search(r"\[([^\[\]]+)\]\s*$", expr)
+            if mi:
+                try:
+                    index = (mi.group(1).strip(), int(gdb.parse_and_eval(mi.group(1))))
+                except (gdb.error, RuntimeError):
+                    pass
+            return {"expr": expr, "base": base, "base_value": bval,
+                    "addr": fa, "dist": abs(fa - bval), "before": fa < bval, "index": index}
+    finally:
+        if old is not None:
+            try:
+                old.select()
+            except gdb.error:
+                pass
+    return None
 
 
 def uninitialized_field(no: dict) -> Optional[dict]:
@@ -1800,6 +1901,7 @@ def explain_crash(rerun: bool = True) -> dict:
         "rust_panic": rust_panic_info(frames),
         "threads": gp.thread_info(),
         "crashed_in_allocator": crashed_in_alloc,
+        "free_path": in_free_path(frames),
         "unfinished_free": undone.to_dict() if undone else None,
         "bad_values": [],
         "pointers": pointer_locals(user) if user else [],
@@ -1902,6 +2004,10 @@ def explain_crash(rerun: bool = True) -> dict:
         report["null_operand"] = null_operand(user, sig.get("fault_addr", report["fault_addr_guess"])) if user else None
     except Exception:
         report["null_operand"] = None
+    try:
+        report["indexed_oob"] = indexed_oob(user, sig.get("fault_addr", report["fault_addr_guess"])) if user else None
+    except Exception:
+        report["indexed_oob"] = None
 
     can = gp.can_restart() and gp.is_live()
     if rerun and smash and user and report["stack_arrays"] and can:
@@ -2614,12 +2720,15 @@ def _verdict(r: dict, h: Optional[heapmod.Heap] = None) -> Tuple[dict, List[dict
             "addr": un["addr"] - un["offset"], "size": un["size"], "site": un["alloc_site"]}],
             pointer=un["expr"])
 
-    # I. null pointer
+    # I. null pointer (a null or near-null base, even when a big field or array
+    # offset carries the fault address a page or more past the first page)
     fa = r["signal"].get("fault_addr", r.get("fault_addr_guess"))
-    if fa is not None and fa < 0x1000 and r["signal"]["signo"] in (7, 11):
-        no = r.get("null_operand")
+    no = r.get("null_operand")
+    if (r["signal"]["signo"] in (7, 11)
+            and ((fa is not None and fa < 0x1000) or (no and no["value"] < 0x1000))):
         nulls = [p["name"] for p in r["pointers"] if p["used_at_crash"] and p["value"] == 0]
-        small = [p for p in r["pointers"] if p["used_at_crash"] and 0 < p["value"] <= fa < p["value"] + 0x1000]
+        small = ([p for p in r["pointers"] if p["used_at_crash"] and 0 < p["value"] <= fa < p["value"] + 0x1000]
+                 if fa is not None else [])
         if no:
             who = (f": `{no['expr']}` is NULL" if no["value"] == 0
                    else f": `{no['expr']}` is 0x{no['value']:x}, not a valid pointer")
@@ -2646,6 +2755,26 @@ def _verdict(r: dict, h: Optional[heapmod.Heap] = None) -> Tuple[dict, List[dict
         sa = _struct_array_oob(r)
         if sa:
             return done("out-of-bounds", sa[0], sa[1])
+        io = r.get("indexed_oob")
+        if io:
+            where = f"{io['dist']:#x} bytes {'before' if io['before'] else 'past'}"
+            ix = io.get("index")
+            idx = (f" with `{ix[0]}` = {ix[1]}"
+                   if ix and not re.fullmatch(r"-?\d+|0[xX][0-9a-fA-F]+", ix[0]) else "")
+            text = (f"out of bounds: `{io['expr']}`{idx} is {where} `{io['base']}` "
+                    f"(0x{io['base_value']:x}), far outside the object it points to")
+            return done("out-of-bounds", text, [])
+
+    # M. crashed inside free() itself, with no overflow or stale-pointer story:
+    # the pointer handed to free is not a valid heap block, so free walked a
+    # bogus chunk header and faulted (a free of a non-heap or interior pointer,
+    # e.g. a delete/delete[] mismatch, or a second free of an already-gone one)
+    if r.get("free_path") and r["signal"]["signo"] in (7, 11) and not r["abort_message"]:
+        text = (f"invalid free: free() called from {_site(r['crash_site'])} faulted inside glibc "
+                f"while reading the chunk header, so the pointer it was given is not a valid heap "
+                f"block -- a free of a non-heap or interior pointer (such as a delete/delete[] "
+                f"mismatch), or a pointer already freed")
+        return done("invalid-free", text, write_steps)
 
     text = f"{r['signal']['name']} at {_site(r['crash_site'])}"
     if r["abort_message"]:

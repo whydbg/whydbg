@@ -191,10 +191,13 @@ for a, text in DATA["comments"]:
     old = listing.getComment(CodeUnit.PRE_COMMENT, addr)
     if not old or text not in old:
         listing.setComment(addr, CodeUnit.PRE_COMMENT, (old + "\\n" if old else "") + text)
-for a, hits in DATA["coverage"]:
+_headed = getState().getTool() is not None  # a tool exists only in the GUI;
+for a, hits in DATA["coverage"]:            # setBackgroundColor throws without one
+    if not _headed:
+        break
     try:
-        setBackgroundColor(toAddr(a + delta), Color(200, 240, 200))  # no-op when headless
-    except Exception:
+        setBackgroundColor(toAddr(a + delta), Color(200, 240, 200))
+    except:  # noqa: E722 -- a stray Java exception must not abort the rest of the script
         pass
 dtm = currentProgram.getDataTypeManager()
 for decl in DATA["decls"]:

@@ -55,6 +55,12 @@ jobs:
         run: sh tests/integration/funcview_smoke.sh
       - name: why diff / taint
         run: sh tests/integration/diff_smoke.sh
+      - name: why guard (ASan-grade UAF / overflow on an unmodified binary)
+        run: sh tests/integration/guard_smoke.sh
+      - name: why fix (suggested source patch)
+        run: sh tests/integration/fix_smoke.sh
+      - name: why is / expressions
+        run: sh tests/integration/expr_smoke.sh
       - name: HTML report
         run: |
           gdb -q -nx -batch -x src/whydbg/gdbinit.py -ex run \
