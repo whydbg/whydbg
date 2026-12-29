@@ -87,6 +87,13 @@ def main() -> int:
         if not m:
             continue
         want = m.group(1)
+        # `// skip-arch: x86_64,aarch64`: skip on these architectures, for a
+        # crash that cannot reproduce there (e.g. aarch64 does not trap an
+        # integer divide-by-zero, so the program exits normally instead).
+        sa = re.search(r"^//\s*skip-arch:\s*(\S+)", head, re.M)
+        if sa and platform.machine() in sa.group(1).split(","):
+            print(f"skip  {os.path.basename(src):<20} (arch {platform.machine()})")
+            continue
         # `// instant: <kind>`: what memory alone can say, when it is less
         # than the traced verdict (the freed block was already reused)
         inst = re.search(r"^//\s*instant:\s*(\S+)", head, re.M)
