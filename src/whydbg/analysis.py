@@ -144,6 +144,18 @@ def in_allocator(frames: List["gdb.Frame"]) -> bool:
     return False
 
 
+def in_free_path(frames: List["gdb.Frame"]) -> bool:
+    """True when the crash is inside glibc's free (or C++ operator delete),
+    before any user frame: freeing a pointer, not allocating one."""
+    for f in frames[:8]:
+        name = f.name() or ""
+        if "free" in name.lower() or name == "arena_for_chunk" or name.startswith("operator delete"):
+            return True
+        if is_user(f):
+            return False
+    return False
+
+
 # ------------------------------------------------------------ process state
 
 def signal_info() -> dict:
@@ -1889,6 +1901,7 @@ def explain_crash(rerun: bool = True) -> dict:
         "rust_panic": rust_panic_info(frames),
         "threads": gp.thread_info(),
         "crashed_in_allocator": crashed_in_alloc,
+        "free_path": in_free_path(frames),
         "unfinished_free": undone.to_dict() if undone else None,
         "bad_values": [],
         "pointers": pointer_locals(user) if user else [],
@@ -2751,6 +2764,17 @@ def _verdict(r: dict, h: Optional[heapmod.Heap] = None) -> Tuple[dict, List[dict
             text = (f"out of bounds: `{io['expr']}`{idx} is {where} `{io['base']}` "
                     f"(0x{io['base_value']:x}), far outside the object it points to")
             return done("out-of-bounds", text, [])
+
+    # M. crashed inside free() itself, with no overflow or stale-pointer story:
+    # the pointer handed to free is not a valid heap block, so free walked a
+    # bogus chunk header and faulted (a free of a non-heap or interior pointer,
+    # e.g. a delete/delete[] mismatch, or a second free of an already-gone one)
+    if r.get("free_path") and r["signal"]["signo"] in (7, 11) and not r["abort_message"]:
+        text = (f"invalid free: free() called from {_site(r['crash_site'])} faulted inside glibc "
+                f"while reading the chunk header, so the pointer it was given is not a valid heap "
+                f"block -- a free of a non-heap or interior pointer (such as a delete/delete[] "
+                f"mismatch), or a pointer already freed")
+        return done("invalid-free", text, write_steps)
 
     text = f"{r['signal']['name']} at {_site(r['crash_site'])}"
     if r["abort_message"]:
