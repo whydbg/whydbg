@@ -15,5 +15,8 @@ fail=0
 check() { echo "$OUT" | grep -qF -- "$1" || { echo "MISSING: $1"; fail=1; }; }
 check "Why is \`p\` = 0x0?"
 check "wrote"
-echo "$OUT" | grep -q "advance" || { echo "MISSING: the write via advance"; fail=1; }
+# The reverse walk must find where p became NULL: the advance() operation,
+# which one ABI attributes to the `return n->next` inside advance (line 7) and
+# another to the `p = advance(p)` call site (line 12). Accept either.
+echo "$OUT" | grep -qE "expr_demo\.c:(7|12)" || { echo "MISSING: the write that set p to NULL (advance, line 7 or 12)"; fail=1; }
 [ "$fail" = 0 ] && echo "expr_smoke: OK" || { echo "expr_smoke: FAIL"; exit 1; }
