@@ -29,8 +29,8 @@ triaging a crash.
 - **Names the primitive.** Tcache poisoning, a cyclic offset in the return address, what
   the next `malloc` returns, checksec, an exploitability rating.
 - **Catches it live, suggests the fix.** `why guard` catches a use-after-free or overflow
-  at the access on the unmodified binary — ASan-grade, no rebuild, even when the bug never
-  crashes; `why fix` turns the verdict into a candidate source patch.
+  at the access on the unmodified binary — caught at the access, no rebuild, even when the
+  bug never crashes; `why fix` turns the verdict into a candidate source patch.
 - **Inside your setup.** A panel in pwndbg's and GEF's context view, ASan builds, core
   dumps and attached processes.
 
@@ -97,7 +97,7 @@ output.)
 | `why` | The verdict, with the evidence and the crashing line (printed automatically on a crash, and on loading a **core dump**). | Instant: reads the stopped process or core, changes nothing |
 | `why fix` | A candidate source change that would stop this crash, with the real variable names — reviewed, never applied. | Instant |
 | `why is <expr>` | Reverse-executes to the writes that made `<expr>` what it is, newest first. | Needs `why record on` first |
-| `why guard [on\|off]` | Catches a use-after-free or overflow live, at the bad access, before (or without) any crash — ASan-grade, no rebuild. | Watchpoints; turn on, then `run` |
+| `why guard [on\|off]` | Catches a use-after-free or overflow live, at the bad access, before (or without) any crash — at the access, no rebuild. | Watchpoints; turn on, then `run` |
 | `why cheat` | One-screen cheat sheet: the short GDB commands and the `why ...` family. | Instant |
 | `why hints [full\|line\|off]` | How much whydbg prints by itself on a crash: the whole verdict (default), one line, or nothing. | Instant |
 | `why prompt [auto\|on\|off]` | The `why➤` prompt: auto uses it only in plain GDB and leaves pwndbg's or GEF's prompt alone; on forces it; off keeps `(gdb)`. | Instant |
@@ -241,13 +241,13 @@ value the way you would ask a colleague. (`why <expr>` works too; use the `is`
 form for a one-letter name like `p`, which GDB would otherwise read as an
 abbreviated subcommand.)
 
-### Guarded: `why guard` — ASan without a rebuild
+### Guarded: `why guard` — catch the access without a rebuild
 
 ![why guard catches a non-crashing use-after-free live, then why fix suggests the patch](docs/guard.gif)
 
 ASan catches a use-after-free or overflow at the access, not at a later crash —
-but it needs you to recompile. `why guard` does the same on the binary you
-already have:
+but it needs you to recompile. `why guard` catches it at the access too, on the
+binary you already have — within a few hardware watchpoints (see below):
 
 ```
 (gdb) why guard on
@@ -521,7 +521,10 @@ MuJS, whose 56,000 heap calls make a traced re-run take minutes):
 Of the 16 Lua bugs on [lua.org/bugs](https://www.lua.org/bugs.html) whose example
 crashes a 64-bit build, whydbg names the right kind of bug for 15 and reports only the
 null dereference a bug ends in for 1 (naming the NULL pointer). Every case, including
-the miss, is in the script. The results are the same with the programs built at `-O2`.
+the miss, is in the script. At `-O2` the optimiser deletes some of these bounds checks,
+so a few crashes surface as the plain null dereference they end in (whydbg names that)
+and one over-long-chunk case stops crashing; the script records the expected result per
+build, and CI runs both `-O0` and `-O2`.
 
 ```
 (gdb) run -s '\' AAAA…
