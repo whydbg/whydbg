@@ -1,4 +1,4 @@
-![whydbg — ask your debugger why](docs/banner.png)
+![whydbg — ask your debugger why](https://raw.githubusercontent.com/whydbg/whydbg/main/docs/banner.png)
 
 # whydbg
 
@@ -17,7 +17,7 @@ whydbg ▸ `why` explains · `why trace` re-runs to find the bad write · `why t
 For developers chasing a segfault, CTF players reading a heap, and security teams
 triaging a crash.
 
-![whydbg in GDB: a stripped CTF heap challenge on glibc 2.27](docs/demo.gif)
+![whydbg in GDB: a stripped CTF heap challenge on glibc 2.27](https://raw.githubusercontent.com/whydbg/whydbg/main/docs/demo.gif)
 
 - **Automatic.** The moment your program crashes, whydbg names the bug — no command to
   remember, from a `why➤` prompt. `why hints line` shrinks it to one line, `why hints off`
@@ -54,7 +54,7 @@ whydbg does not replace pwndbg, GEF, ASan or rr — it answers a question they l
 ASan is stronger when you can rebuild; rr is stronger for deep time-travel. whydbg is the
 one that works on the crash in front of you, now, and says what the bug is.
 
-**Status: early release (v0.1.2).** Linux, glibc, x86-64 and aarch64, C/C++.
+**Status: early release (v0.1.3).** Linux, glibc, x86-64 and aarch64, C/C++.
 
 **musl (Alpine):** whydbg loads and names the crash — null dereference, stack
 overflow, a failed `assert()`, stack smashing — and `why trace` still works,
@@ -204,7 +204,7 @@ not crash the same way — a race, a timestamp, an address from the environment.
 walks the **same** run backwards to every write that touched the memory the
 crash fell over — newest first.
 
-![why record then why rewind: the free site from one recorded run, no re-run](docs/rewind.gif)
+![why record then why rewind: the free site from one recorded run, no re-run](https://raw.githubusercontent.com/whydbg/whydbg/main/docs/rewind.gif)
 
 ```
 (gdb) break main
@@ -252,7 +252,7 @@ abbreviated subcommand.)
 
 ### Guarded: `why guard` — catch the access without a rebuild
 
-![why guard catches a non-crashing use-after-free live, then why fix suggests the patch](docs/guard.gif)
+![why guard catches a non-crashing use-after-free live, then why fix suggests the patch](https://raw.githubusercontent.com/whydbg/whydbg/main/docs/guard.gif)
 
 ASan catches a use-after-free or overflow at the access, not at a later crash —
 but it needs you to recompile. `why guard` catches it at the access too, on the
@@ -340,7 +340,7 @@ while it waits. GDB runs no server and no threads.
 A disassembler is static: it shows what a function *could* do. whydbg is inside the
 process, so it shows what it *did* on the way to the crash.
 
-![why func --trace then why struct on a stripped binary](docs/func.gif)
+![why func --trace then why struct on a stripped binary](https://raw.githubusercontent.com/whydbg/whydbg/main/docs/func.gif)
 
 **`why func`** — the crashing function with the runtime values filled in. With source it
 is the source; stripped, it is the disassembly, with function bounds from `.eh_frame` (or,
@@ -390,7 +390,7 @@ function on both runs and compares them: where control flow first split, which l
 only one run, and the values that differed. The second input is whatever you would type
 after `run` (`why diff < good.txt`).
 
-![why diff: a crashing input next to a surviving one](docs/diff.gif)
+![why diff: a crashing input next to a surviving one](https://raw.githubusercontent.com/whydbg/whydbg/main/docs/diff.gif)
 
 ```
 (gdb) run < crash.txt
