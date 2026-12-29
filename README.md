@@ -74,11 +74,20 @@ from `unsafe`/FFI or a raw pointer — which gets the same memory verdict as C.
 
 ```sh
 sudo apt install gdb libc6-dbg          # Fedora: dnf install gdb glibc-debuginfo
+pip install whydbg && whydbg install    # adds one load line to ~/.gdbinit
+```
+
+`whydbg install` only writes that line (`whydbg uninstall` removes it); `whydbg` by itself
+prints it so you can add it yourself. Install into the Python your GDB uses — the system
+Python for a distribution GDB — so GDB can import it (`pip install --user whydbg` usually
+lands there). Or clone and `source` it, no pip:
+
+```sh
 git clone https://github.com/whydbg/whydbg ~/.whydbg
 echo "source ~/.whydbg/src/whydbg/gdbinit.py" >> ~/.gdbinit
 ```
 
-Works alongside pwndbg, GEF and peda: source it after them. Needs GDB with Python 3 (any
+Works alongside pwndbg, GEF and peda: load it after them. Needs GDB with Python 3 (any
 distribution GDB). The libc debug symbols help but are not required: without them whydbg
 reads the glibc version from the libc file and finds `main_arena` in its data segment.
 

@@ -12,7 +12,7 @@ license = "MIT"
 license-files = ["LICENSE"]
 keywords = ["gdb", "debugger", "heap", "glibc", "malloc", "use-after-free", "pwndbg", "gef", "ctf", "exploit"]
 classifiers = [
-    "Development Status :: 1 - Planning",
+    "Development Status :: 3 - Alpha",
     "Environment :: Console",
     "Intended Audience :: Developers",
     "Operating System :: POSIX :: Linux",
@@ -21,6 +21,9 @@ classifiers = [
     "Topic :: Software Development :: Debuggers",
     "Topic :: Security",
 ]
+
+[project.scripts]
+whydbg = "whydbg.__main__:main"
 
 [project.urls]
 Homepage = "https://github.com/whydbg/whydbg"
