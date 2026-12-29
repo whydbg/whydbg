@@ -380,6 +380,34 @@ def _out_of_bounds(r: dict) -> Optional[Tuple[str, List[dict]]]:
         live = [a for a in allocs if a.contains(addr)]
         return (live or [None])[-1]
 
+    # 0. a valid base pointer carried out of range by a large index: the fault
+    #    address is exactly base + index*element for an integer seen on the line.
+    #    This needs no heap tracking, so it names an indexed OOB in the instant
+    #    verdict (`a[i]` with a huge or negative `i`), not just under `why trace`.
+    if fa is not None:
+        for p in r["pointers"]:
+            if not p["used_at_crash"] or p["value"] < 0x10000:
+                continue
+            base = p["value"]
+            if abs(fa - base) < 0x1000:
+                continue  # a near miss is an overflow, named by the block logic below
+            for iv in r.get("int_values") or []:
+                v = iv["value"]
+                if abs(v) < 2:
+                    continue
+                for k in (1, 2, 4, 8, 16, 24, 32, 48, 64):
+                    if (base + v * k) & MASK64 != fa:
+                        continue
+                    d = abs(fa - base)
+                    side = "before" if fa < base else "past the end of"
+                    a = owner(base)
+                    if a is not None:
+                        site = _site(a.alloc.frames[0].to_dict()) if a.alloc.frames else "an unknown site"
+                        return (f"`{p['name']}` indexed with `{iv['name']}` = {v} reaches {d:#x} bytes "
+                                f"{side} the {a.size}-byte block allocated at {site}"), _alloc_steps([a])
+                    return (f"`{p['name']}` (0x{base:x}) indexed with `{iv['name']}` = {v} reaches "
+                            f"0x{fa:x}, {d:#x} bytes {'before' if fa < base else 'past'} it"), []
+
     for p in r["pointers"]:
         if not p["used_at_crash"] or p.get("status") != "untracked" or p["value"] < 0x10000:
             continue
