@@ -1148,7 +1148,10 @@ class WhyChunk(gdb.Command):
         expr = re.sub(r"(^|\s)--json(\s|$)", " ", arg).strip()
         if not expr:
             raise gdb.GdbError("usage: why chunk <expr> [--json]")
-        cmd_chunk(expr, as_json)
+        try:
+            cmd_chunk(expr, as_json)
+        except gdb.error as e:
+            raise gdb.GdbError(str(e))
 
 
 class WhyEvents(gdb.Command):
@@ -1553,7 +1556,10 @@ class WhyTaint(gdb.Command):
 
     def invoke(self, arg, from_tty):
         from whydbg import taint
-        taint.run(arg)
+        try:
+            taint.run(arg)
+        except gdb.error as e:
+            raise gdb.GdbError(str(e))
 
 
 class WhyWhoWrote(gdb.Command):
@@ -1567,7 +1573,10 @@ class WhyWhoWrote(gdb.Command):
         flags, rest = _split_flags(arg)
         if not rest:
             raise gdb.GdbError("usage: why who-wrote <expr> [--json]")
-        addr = int(gdb.parse_and_eval(" ".join(rest))) & 0xFFFFFFFFFFFFFFFF
+        try:
+            addr = int(gdb.parse_and_eval(" ".join(rest))) & 0xFFFFFFFFFFFFFFFF
+        except gdb.error as e:
+            raise gdb.GdbError(str(e))
         r = analysis.who_wrote(addr)
         if "--json" in flags:
             print(_hexify(r))
