@@ -1264,6 +1264,64 @@ def null_operand(f: "gdb.Frame", fa: Optional[int]) -> Optional[dict]:
     return found
 
 
+def indexed_oob(f: "gdb.Frame", fa: Optional[int]) -> Optional[dict]:
+    """A valid base pointer or array indexed out of range on the crash line:
+    `a[i]` or `p->buf[i]` whose element address is the fault address but lands
+    far from the base. Source-driven, so it names the step even when the index
+    is a literal the registers do not keep, and it needs no heap tracking."""
+    if fa is None or fa < 0x10000:
+        return None
+    line = source_line(f)
+    if not line:
+        return None
+    try:
+        old = gdb.selected_frame()
+    except gdb.error:
+        old = None
+    try:
+        f.select()
+        for m in _EXPR.finditer(line.split("//")[0]):
+            expr = m.group(0).strip()
+            if "[" not in expr and "->" not in expr and "." not in expr:
+                continue
+            try:
+                if (int(gdb.parse_and_eval(f"&({expr})")) & MASK64) != fa:
+                    continue
+            except (gdb.error, RuntimeError):
+                continue
+            cut = max(expr.rfind("["), expr.rfind("->"), expr.rfind("."))
+            base = expr[:cut].strip()
+            try:
+                bv = gdb.parse_and_eval(base)
+                bt = bv.type.strip_typedefs()
+                if bt.code == gdb.TYPE_CODE_ARRAY:
+                    bval = int(bv.address) & MASK64
+                elif bt.code == gdb.TYPE_CODE_PTR:
+                    bval = int(bv) & MASK64
+                else:
+                    continue
+            except (gdb.error, RuntimeError):
+                continue
+            if bval == 0 or abs(fa - bval) < 0x1000:
+                continue  # null, or a near miss the null/overflow logic owns
+            index = None
+            mi = re.search(r"\[([^\[\]]+)\]\s*$", expr)
+            if mi:
+                try:
+                    index = (mi.group(1).strip(), int(gdb.parse_and_eval(mi.group(1))))
+                except (gdb.error, RuntimeError):
+                    pass
+            return {"expr": expr, "base": base, "base_value": bval,
+                    "addr": fa, "dist": abs(fa - bval), "before": fa < bval, "index": index}
+    finally:
+        if old is not None:
+            try:
+                old.select()
+            except gdb.error:
+                pass
+    return None
+
+
 def uninitialized_field(no: dict) -> Optional[dict]:
     """Was the NULL (or bad) field ever written after malloc returned its
     block? Re-run from that malloc with a watchpoint on the field. No write
@@ -1933,6 +1991,10 @@ def explain_crash(rerun: bool = True) -> dict:
         report["null_operand"] = null_operand(user, sig.get("fault_addr", report["fault_addr_guess"])) if user else None
     except Exception:
         report["null_operand"] = None
+    try:
+        report["indexed_oob"] = indexed_oob(user, sig.get("fault_addr", report["fault_addr_guess"])) if user else None
+    except Exception:
+        report["indexed_oob"] = None
 
     can = gp.can_restart() and gp.is_live()
     if rerun and smash and user and report["stack_arrays"] and can:
@@ -2680,6 +2742,15 @@ def _verdict(r: dict, h: Optional[heapmod.Heap] = None) -> Tuple[dict, List[dict
         sa = _struct_array_oob(r)
         if sa:
             return done("out-of-bounds", sa[0], sa[1])
+        io = r.get("indexed_oob")
+        if io:
+            where = f"{io['dist']:#x} bytes {'before' if io['before'] else 'past'}"
+            ix = io.get("index")
+            idx = (f" with `{ix[0]}` = {ix[1]}"
+                   if ix and not re.fullmatch(r"-?\d+|0[xX][0-9a-fA-F]+", ix[0]) else "")
+            text = (f"out of bounds: `{io['expr']}`{idx} is {where} `{io['base']}` "
+                    f"(0x{io['base_value']:x}), far outside the object it points to")
+            return done("out-of-bounds", text, [])
 
     text = f"{r['signal']['name']} at {_site(r['crash_site'])}"
     if r["abort_message"]:
