@@ -54,7 +54,7 @@ whydbg does not replace pwndbg, GEF, ASan or rr — it answers a question they l
 ASan is stronger when you can rebuild; rr is stronger for deep time-travel. whydbg is the
 one that works on the crash in front of you, now, and says what the bug is.
 
-**Status: early release (v0.1.1).** Linux, glibc, x86-64 and aarch64, C/C++.
+**Status: early release (v0.1.2).** Linux, glibc, x86-64 and aarch64, C/C++.
 
 **musl (Alpine):** whydbg loads and names the crash — null dereference, stack
 overflow, a failed `assert()`, stack smashing — and `why trace` still works,
