@@ -1185,7 +1185,10 @@ def null_operand(f: "gdb.Frame", fa: Optional[int]) -> Optional[dict]:
                     val = int(v) & MASK64
                 except (gdb.error, RuntimeError):
                     continue
-                if val <= fa < val + 0x1000:
+                # a null (or near-null) base plus a field/array offset: the offset
+                # can be a whole page or more for a big struct or index, so allow the
+                # offset up to the outer 64 KiB null window, not just one page
+                if val <= fa < val + 0x10000:
                     index = None
                     if d.group(0) == "[":
                         inner = re.match(r"\[([^\[\]]*)\]", expr[d.start():])
@@ -1215,7 +1218,7 @@ def null_operand(f: "gdb.Frame", fa: Optional[int]) -> Optional[dict]:
                     val = int(v) & MASK64
                 except (gdb.error, RuntimeError):
                     continue
-                if val <= fa < val + 0x1000:
+                if val <= fa < val + 0x10000:
                     found = {"expr": expr, "value": val, "index": None, "passed": True}
                     if val == 0:
                         break
@@ -2614,12 +2617,15 @@ def _verdict(r: dict, h: Optional[heapmod.Heap] = None) -> Tuple[dict, List[dict
             "addr": un["addr"] - un["offset"], "size": un["size"], "site": un["alloc_site"]}],
             pointer=un["expr"])
 
-    # I. null pointer
+    # I. null pointer (a null or near-null base, even when a big field or array
+    # offset carries the fault address a page or more past the first page)
     fa = r["signal"].get("fault_addr", r.get("fault_addr_guess"))
-    if fa is not None and fa < 0x1000 and r["signal"]["signo"] in (7, 11):
-        no = r.get("null_operand")
+    no = r.get("null_operand")
+    if (r["signal"]["signo"] in (7, 11)
+            and ((fa is not None and fa < 0x1000) or (no and no["value"] < 0x1000))):
         nulls = [p["name"] for p in r["pointers"] if p["used_at_crash"] and p["value"] == 0]
-        small = [p for p in r["pointers"] if p["used_at_crash"] and 0 < p["value"] <= fa < p["value"] + 0x1000]
+        small = ([p for p in r["pointers"] if p["used_at_crash"] and 0 < p["value"] <= fa < p["value"] + 0x1000]
+                 if fa is not None else [])
         if no:
             who = (f": `{no['expr']}` is NULL" if no["value"] == 0
                    else f": `{no['expr']}` is 0x{no['value']:x}, not a valid pointer")
