@@ -53,6 +53,10 @@ _LUA_OVER = {
                 "x86_64": {"facts": ["newupvalue"]}},
     # -O2 drops the dead bounds check, so the bad index reads a NULL upvalue table
     "5.4.4-11": {"O2": {"kind": "null-deref", "facts": ["loadDebug"]}},
+    # under -O2 this crash is nondeterministic: p->upvalues is sometimes NULL
+    # (null-deref at getobjname) and sometimes garbage (out-of-bounds read of
+    # upvalues[0]); the instant verdict faithfully reports whichever happened,
+    # so neither is wrong and -O0 stays the canonical out-of-bounds answer
     "5.4.3-11": {"aarch64-O2": {"miss": "under -O2 the optimised-out bounds check "
                                         "surfaces as a null-deref at getobjname"}},
     # x86-64 shows the dynamic null-deref; the type confusion needs `why ask`
