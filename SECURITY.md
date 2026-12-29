@@ -5,10 +5,11 @@
 whydbg is an early release. Security fixes land on the latest `0.1.x` and in
 `main`; please test against the newest release before reporting.
 
-| Version | Supported |
-|---------|-----------|
-| 0.1.x   | ✅        |
-| < 0.1   | ❌        |
+| Version | Supported | Notes |
+|---------|:---------:|-------|
+| 0.1.2 (latest) | ✅ | Current release — fixes land here. |
+| 0.1.0 – 0.1.1  | ⚠️ | Please upgrade to the latest `0.1.x` first. |
+| < 0.1          | ❌ | Pre-release, not supported. |
 
 ## Reporting a vulnerability
 
