@@ -298,9 +298,12 @@ and whydbg names it — on the unmodified binary, no rebuild:
 
 It is page-granular (Electric Fence style): memory-heavy and slow, and it
 catches past-the-end overflow and use-after-free, not intra-object writes or
-underflow at ASan's byte-level redzone granularity. It is a debugging aid for
-the crash in front of you, not a reason to skip rebuilding with ASan when you
-can. `why guard preload off` restores the normal allocator.
+underflow at ASan's byte-level redzone granularity. Because each block keeps the
+malloc ABI alignment (≥ 16 bytes, so SSE/NEON aligned stores are safe), up to 15
+bytes of slack can sit between the block's end and the guard page, so the very
+smallest overruns may not fault. It is a debugging aid for the crash in front of
+you, not a reason to skip rebuilding with ASan when you can. `why guard preload
+off` restores the normal allocator.
 
 ### Suggested: `why fix`
 

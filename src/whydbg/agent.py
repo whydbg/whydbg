@@ -54,12 +54,31 @@ READ_ONLY = {
     "search-pattern", "grep", "pattern", "scan", "canary", "aslr", "entry-break",
 }
 WHY_READ_ONLY = {"", "explain", "heap", "chunk", "events", "summary", "graph"}
-# Not even with --write: they run code outside GDB, or end the session
-NEVER = {"shell", "!", "python", "py", "pi", "python-interactive", "pipe", "|", "source",
-         "quit", "q", "make", "define", "document", "alias", "guile", "gu", "compile",
-         "expression", "dump", "append", "restore", "generate-core-file", "gcore",
-         "cd", "edit", "save", "set logging", "tui"}
+# Canonical commands that must never run, even with --write: they execute code
+# outside GDB's inspection, edit files, or end the session. A typed abbreviation
+# of any of these (e.g. `she` for shell, `pyt` for python) is refused too, because
+# GDB resolves it to the full command.
+DANGER_FULL = (
+    "shell", "python", "python-interactive", "pipe", "source", "make",
+    "define", "document", "alias", "guile", "compile", "expression",
+    "dump", "append", "restore", "generate-core-file", "gcore", "cd",
+    "edit", "save", "quit", "tui", "eval",
+)
+DANGER_EXACT = {"!", "|", "q"}  # one-character forms GDB accepts
+# These run an arbitrary trailing command, so the first word hides what runs:
+# `frame apply ... shell`, `thread apply ... python`, and the -s aliases.
+NESTED_EXEC = {"faas", "taas", "tfaas", "with", "commands", "command"}
 NEVER_WHY = {"ask", "tui"}
+
+
+def _is_danger(word: str) -> bool:
+    """True if `word` is, or abbreviates, a command that must never run."""
+    w = word.lower()
+    if w in DANGER_EXACT:
+        return True
+    if len(w) < 2:
+        return False  # single letters are inspection abbrevs (p, x, i, l, u, f)
+    return any(full.startswith(w) for full in DANGER_FULL)
 
 
 def check(cmd: str, write: bool) -> Optional[str]:
@@ -69,21 +88,27 @@ def check(cmd: str, write: bool) -> Optional[str]:
         return "empty or multi-line command"
     m = re.match(r"[!|]|[A-Za-z_][\w-]*", c)
     word = m.group(0) if m else ""
-    sub = c[len(word):].split()[0] if c[len(word):].split() else ""
-    if word in NEVER:
+    rest = c[len(word):].split()
+    sub = rest[0] if rest else ""
+    wl = word.lower()
+    if _is_danger(word):
         return f"`{word}` is not available to the agent"
-    if word == "why":
-        sub = sub if not sub.startswith("--") else ""
-        if sub in NEVER_WHY:
-            return f"`why {sub}` is not available to the agent"
-        if write or sub in WHY_READ_ONLY:
-            return None
-        return f"`why {sub}` re-runs or changes the program (the user can allow it with `why ask --write`)"
-    if word == "set" and sub == "logging":
+    if wl in NESTED_EXEC:
+        return f"`{word}` can run an arbitrary command and is not available to the agent"
+    if wl in ("frame", "f", "thread", "t") and sub.lower().startswith("ap"):
+        return f"`{word} apply` can run an arbitrary command and is not available to the agent"
+    if wl == "set" and sub.lower().startswith("log"):
         return "`set logging` is not available to the agent"
+    if wl == "why":
+        s = sub if not sub.startswith("--") else ""
+        if s in NEVER_WHY:
+            return f"`why {s}` is not available to the agent"
+        if write or s in WHY_READ_ONLY:
+            return None
+        return f"`why {s}` re-runs or changes the program (the user can allow it with `why ask --write`)"
     if write:
         return None
-    if word not in READ_ONLY:
+    if wl not in READ_ONLY:
         return (f"`{word}` is not an inspection command; this session is read-only "
                 f"(the user can allow changes with `why ask --write`)")
     return None
@@ -358,8 +383,13 @@ def ask(question: str, agent: Optional[str] = None, new: bool = False, write: bo
     env = dict(os.environ, WHYDBG_GDB_CMD=os.path.join(d, "gdb-cmd"))
     env["PATH"] = d + os.pathsep + env.get("PATH", "")
     try:
+        # Codex runs with --sandbox workspace-write; anchor its workspace to the
+        # private bridge dir `d` so it can write the IPC files but not the sources
+        # (it still reads them). Claude has no Write/Edit tool, so it keeps the
+        # source dir as cwd.
+        cwd = d if name == "codex" else None
         proc = subprocess.Popen(argv(name, prompt, d, sid), stdin=subprocess.DEVNULL,
-                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, cwd=cwd)
     except OSError as e:
         print(f"whydbg: could not start {name}: {e}")
         return 1

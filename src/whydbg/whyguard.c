@@ -3,8 +3,9 @@
  * Catches heap overflows and use-after-free at the ACCESS, on an unmodified
  * binary, with no rebuild -- covering what `why guard` (a few hardware
  * watchpoints, 8 bytes each) cannot. Each allocation gets its own pages with a
- * PROT_NONE guard page right after the end-aligned user data, so a one-byte
- * overrun faults at once. free() turns the block's pages PROT_NONE and
+ * PROT_NONE guard page right after the user data, which is placed as close to
+ * the guard as the malloc ABI alignment (>= 16 bytes) allows, so an overrun
+ * faults at once. free() turns the block's pages PROT_NONE and
  * quarantines them, so a later read/write of freed memory faults too. The fault
  * is a clean SIGSEGV at the offending instruction; whydbg then reads the
  * registry this allocator exports and names the bug: heap overflow or
@@ -101,18 +102,34 @@ static void quarantine_push(void *base, size_t len, uint64_t rec) {
     }
 }
 
-static void *wg_alloc(size_t n) {
+#define WG_MINALIGN 16  /* malloc() alignment on LP64 (max_align_t) */
+
+/* Allocate n bytes aligned to `align` (a power of two), with a guard page right
+ * after. The block is 16-byte (or `align`) aligned per the malloc ABI, so SSE /
+ * NEON aligned stores do not fault; up to align-1 bytes of slack may sit between
+ * the block end and the guard page. Returns NULL (no crash) on overflow/OOM. */
+static void *wg_alloc_aligned(size_t n, size_t align) {
     size_t ps = pagesz();
-    size_t need = n + sizeof(struct hdr);
+    if (align < WG_MINALIGN) align = WG_MINALIGN;
+    if (n > SIZE_MAX - sizeof(struct hdr) - align - ps) return NULL; /* ENOMEM */
+    size_t need = n + sizeof(struct hdr) + (align - 1);
     size_t datapages = (need + ps - 1) / ps;
     if (datapages == 0) datapages = 1;
+    if (datapages > SIZE_MAX / ps - 1) return NULL;                 /* ENOMEM */
     size_t maplen = (datapages + 1) * ps;
     void *base = mmap(NULL, maplen, PROT_READ | PROT_WRITE,
                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (base == MAP_FAILED) return NULL;
     void *guard = (char *)base + datapages * ps;
     mprotect(guard, ps, PROT_NONE);
-    char *user = (char *)guard - n; /* end-align: last byte abuts the guard page */
+    /* Align (guard - n) down so the block honours the ABI alignment and its last
+     * byte sits as near the guard page as that alignment allows. */
+    uintptr_t u = ((uintptr_t)guard - n) & ~((uintptr_t)align - 1);
+    char *user = (char *)u;
+    if (user - sizeof(struct hdr) < (char *)base) { /* no room for the header */
+        munmap(base, maplen);
+        return NULL;
+    }
     struct hdr *h = (struct hdr *)(user - sizeof(struct hdr));
     uint64_t rec = rec_add((uint64_t)(uintptr_t)user, n,
                            (uint64_t)(uintptr_t)base, maplen);
@@ -120,6 +137,8 @@ static void *wg_alloc(size_t n) {
     h->rec = rec;
     return user;
 }
+
+static void *wg_alloc(size_t n) { return wg_alloc_aligned(n, WG_MINALIGN); }
 
 static struct hdr *wg_hdr(void *p) {
     struct hdr *h = (struct hdr *)((char *)p - sizeof(struct hdr));
@@ -166,22 +185,17 @@ void *realloc(void *p, size_t n) {
 }
 
 int posix_memalign(void **out, size_t align, size_t n) {
-    size_t ps = pagesz();
-    if (align <= sizeof(void *)) align = sizeof(void *);
-    void *p = wg_alloc(n ? n : 1);
+    if (align < sizeof(void *) || (align & (align - 1)) != 0) return 22; /* EINVAL */
+    void *p = wg_alloc_aligned(n ? n : 1, align);
     if (!p) return 12; /* ENOMEM */
-    if (((uintptr_t)p % align) == 0) { *out = p; return 0; }
-    struct hdr *h = wg_hdr(p);
-    if (h && h->rec < __whyguard_count && align <= ps) {
-        *out = (void *)(uintptr_t)__whyguard_table[h->rec].base; /* page-aligned */
-        return 0;
-    }
-    *out = p; return 0;
+    *out = p; /* aligned AND backed by a header, so free() works */
+    return 0;
 }
 
 void *memalign(size_t align, size_t n) {
-    void *p = NULL;
-    return posix_memalign(&p, align, n) ? NULL : p;
+    size_t a = sizeof(void *);
+    while (a < align) a <<= 1; /* round up to a power of two */
+    return wg_alloc_aligned(n ? n : 1, a);
 }
 
 void *aligned_alloc(size_t align, size_t n) { return memalign(align, n); }
