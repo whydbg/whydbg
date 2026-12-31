@@ -294,14 +294,7 @@ demand): each block gets its own guard page, and freed blocks are quarantined.
 A one-byte overflow or a use-after-free at any offset then faults at the access,
 and whydbg names it — on the unmodified binary, no rebuild:
 
-```
-(gdb) why guard preload
-(gdb) run
-
- ✖ HEAP BUFFER OVERFLOW ───────────────────────────────── SIGSEGV · from memory
-   main (demo.c:16) reached 0x…, past the end of the 16-byte block at 0x…
-   — caught at the access by the whyguard guard page, no rebuild
-```
+![why guard preload catches a heap overflow at the access on an unmodified binary, no rebuild](https://raw.githubusercontent.com/whydbg/whydbg/main/docs/whyguard.gif)
 
 It is page-granular (Electric Fence style): memory-heavy and slow, and it
 catches past-the-end overflow and use-after-free, not intra-object writes or
