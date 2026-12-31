@@ -1,0 +1,49 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="830" height="490" viewBox="0 0 830 490" font-family="-apple-system,Segoe UI,Helvetica,Arial,sans-serif">
+<rect width="830" height="490" fill="#ffffff"/>
+<text x="196" y="34" font-size="19" font-weight="700" fill="#1f2328">whydbg: bug class named correctly on real crashers</text>
+<text x="196" y="56" font-size="12.5" fill="#59636e">20 cases, 78 crash datapoints across x86-64 / aarch64, -O0 / -O2. 0 unexpected failures.</text>
+<text x="196" y="74" font-size="12.5" fill="#59636e">Crashers in the classes whydbg targets; misses are shown, not hidden.</text>
+<line x1="196.0" y1="90" x2="196.0" y2="432" stroke="#f0f3f6"/>
+<text x="196.0" y="448" font-size="11" fill="#59636e" text-anchor="middle">0</text>
+<line x1="290.0" y1="90" x2="290.0" y2="432" stroke="#f0f3f6"/>
+<text x="290.0" y="448" font-size="11" fill="#59636e" text-anchor="middle">4</text>
+<line x1="384.0" y1="90" x2="384.0" y2="432" stroke="#f0f3f6"/>
+<text x="384.0" y="448" font-size="11" fill="#59636e" text-anchor="middle">8</text>
+<line x1="478.0" y1="90" x2="478.0" y2="432" stroke="#f0f3f6"/>
+<text x="478.0" y="448" font-size="11" fill="#59636e" text-anchor="middle">12</text>
+<line x1="572.0" y1="90" x2="572.0" y2="432" stroke="#f0f3f6"/>
+<text x="572.0" y="448" font-size="11" fill="#59636e" text-anchor="middle">16</text>
+<line x1="666.0" y1="90" x2="666.0" y2="432" stroke="#f0f3f6"/>
+<text x="666.0" y="448" font-size="11" fill="#59636e" text-anchor="middle">20</text>
+<line x1="760.0" y1="90" x2="760.0" y2="432" stroke="#f0f3f6"/>
+<text x="760.0" y="448" font-size="11" fill="#59636e" text-anchor="middle">24</text>
+<text x="184" y="118.0" font-size="13" fill="#1f2328" text-anchor="end">stack-exhaustion</text>
+<rect x="196" y="96" width="470.0" height="36" rx="4" fill="#d2dbe3"/>
+<rect x="196" y="96" width="470.0" height="36" rx="4" fill="#2da44e"/>
+<text x="676.0" y="118.0" font-size="12.5" font-weight="600" fill="#1f2328">20/20</text>
+<text x="184" y="167.0" font-size="13" fill="#1f2328" text-anchor="end">heap-overflow</text>
+<rect x="196" y="145" width="282.0" height="36" rx="4" fill="#d2dbe3"/>
+<rect x="196" y="145" width="282.0" height="36" rx="4" fill="#2da44e"/>
+<text x="488.0" y="167.0" font-size="12.5" font-weight="600" fill="#1f2328">12/12</text>
+<text x="184" y="216.0" font-size="13" fill="#1f2328" text-anchor="end">use-after-free</text>
+<rect x="196" y="194" width="376.0" height="36" rx="4" fill="#d2dbe3"/>
+<rect x="196" y="194" width="305.5" height="36" rx="4" fill="#2da44e"/>
+<text x="582.0" y="216.0" font-size="12.5" font-weight="600" fill="#1f2328">13/16</text>
+<text x="184" y="265.0" font-size="13" fill="#1f2328" text-anchor="end">out-of-bounds</text>
+<rect x="196" y="243" width="282.0" height="36" rx="4" fill="#d2dbe3"/>
+<rect x="196" y="243" width="235.0" height="36" rx="4" fill="#2da44e"/>
+<text x="488.0" y="265.0" font-size="12.5" font-weight="600" fill="#1f2328">10/12</text>
+<text x="184" y="314.0" font-size="13" fill="#1f2328" text-anchor="end">null-deref</text>
+<rect x="196" y="292" width="235.0" height="36" rx="4" fill="#d2dbe3"/>
+<rect x="196" y="292" width="235.0" height="36" rx="4" fill="#2da44e"/>
+<text x="441.0" y="314.0" font-size="12.5" font-weight="600" fill="#1f2328">10/10</text>
+<text x="184" y="363.0" font-size="13" fill="#1f2328" text-anchor="end">uninitialized</text>
+<rect x="196" y="341" width="94.0" height="36" rx="4" fill="#d2dbe3"/>
+<rect x="196" y="341" width="94.0" height="36" rx="4" fill="#2da44e"/>
+<text x="300.0" y="363.0" font-size="12.5" font-weight="600" fill="#1f2328">4/4</text>
+<text x="184" y="412.0" font-size="13" fill="#1f2328" text-anchor="end">type-confusion</text>
+<rect x="196" y="390" width="94.0" height="36" rx="4" fill="#d2dbe3"/>
+<rect x="196" y="390" width="47.0" height="36" rx="4" fill="#2da44e"/>
+<text x="300.0" y="412.0" font-size="12.5" font-weight="600" fill="#1f2328">2/4</text>
+<text x="196" y="474" font-size="12.5" fill="#59636e">Total correct verdicts: <tspan font-weight="700" fill="#1f2328">71/78</tspan> (91%) &#183; median 5s per case &#183; CI run 5f911d8</text>
+</svg>

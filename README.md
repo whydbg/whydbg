@@ -512,6 +512,13 @@ What whydbg reads without any symbols:
 info, runs the public proofs of concept and checks what `why trace` says (`why` for
 MuJS, whose 56,000 heap calls make a traced re-run take minutes):
 
+![whydbg names the right bug class on 71 of 78 real-crash datapoints, across x86-64 and aarch64 at -O0 and -O2, with no unexpected failures](https://raw.githubusercontent.com/whydbg/whydbg/main/docs/realbugs.png)
+
+Across x86-64 and aarch64 at `-O0` and `-O2`, whydbg names the right bug class on
+71 of 78 crash datapoints and never fails unexpectedly; the few misses are the known
+ones below, built into the script. Regenerate the chart with
+`python3 scripts/check-realbugs.py | python3 scripts/bench-chart.py > docs/realbugs.svg`.
+
 | Bug | whydbg says |
 |---|---|
 | **CVE-2021-3156** sudo "Baron Samedit" | heap overflow: `set_cmnd (sudoers.c:974)` wrote past the end of the 203-byte block from `set_cmnd (sudoers.c:960)` (through `to`) |
