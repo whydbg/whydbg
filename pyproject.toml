@@ -34,6 +34,7 @@ path = "src/whydbg/__init__.py"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/whydbg"]
+artifacts = ["src/whydbg/whyguard.c"]  # the LD_PRELOAD guard allocator, compiled on demand
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

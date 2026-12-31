@@ -1252,17 +1252,52 @@ class WhyTrace(gdb.Command):
         print(_hexify(r) if "--json" in flags else analysis.format_report(r))
 
 
+def _whyguard_lib() -> str:
+    """Compile the whyguard LD_PRELOAD allocator (shipped as whyguard.c next to
+    this plugin) to a cached .so and return its path. Built with -g so whydbg can
+    read its exported registry as typed values. Raises gdb.GdbError with a manual
+    command if there is no C compiler."""
+    import shutil
+    import subprocess
+    src = os.path.join(os.path.dirname(__file__), "whyguard.c")
+    if not os.path.exists(src):
+        raise gdb.GdbError(f"whydbg: whyguard.c not found next to the plugin ({src})")
+    cache = os.path.join(os.path.expanduser("~/.cache"), "whydbg")
+    os.makedirs(cache, exist_ok=True)
+    so = os.path.join(cache, "whyguard.so")
+    if not os.path.exists(so) or os.path.getmtime(so) < os.path.getmtime(src):
+        cc = shutil.which("cc") or shutil.which("gcc")
+        if not cc:
+            raise gdb.GdbError(
+                "whydbg: no C compiler (cc/gcc) to build the whyguard preload. Build it once:\n"
+                f"  cc -g -shared -fPIC -O2 -o {so} {src}\n"
+                f"then in GDB:  set environment LD_PRELOAD={so}")
+        p = subprocess.run([cc, "-g", "-shared", "-fPIC", "-O2", "-o", so, src],
+                           capture_output=True, text=True)
+        if p.returncode != 0:
+            raise gdb.GdbError("whydbg: could not build whyguard.so:\n" + (p.stderr or "")[:400])
+    return so
+
+
 class WhyGuard(gdb.Command):
-    """why guard [on|off]: catch a use-after-free or heap overflow live, the
-    instant the program touches the wrong memory -- before the crash, or when
+    """why guard [on|off|preload]: catch a use-after-free or heap overflow live,
+    the instant the program touches the wrong memory -- before the crash, or when
     there would never be one.
 
-    No ASan and no rebuild: it works on the binary you already have. It watches
-    recently-freed blocks (a later read or write = use-after-free) and the bytes
-    just past live blocks (a write there = overflow) with hardware watchpoints,
-    and stops at the bad access, naming the block's allocate and free sites.
-    Turn it on, then `continue`. Hardware watchpoints are few, so it guards a
-    rolling window of the most recent blocks."""
+    No ASan and no rebuild: it works on the binary you already have.
+
+    `why guard on` watches recently-freed blocks (a later read or write =
+    use-after-free) and the bytes just past live blocks (a write = overflow) with
+    hardware watchpoints, and stops at the bad access, naming the block's allocate
+    and free sites. Turn it on, then `continue`. Hardware watchpoints are few, so
+    it guards a rolling window of the most recent blocks.
+
+    `why guard preload` arms a stronger, allocator-level guard for the next run:
+    an LD_PRELOAD allocator gives every block its own guard page (overflow faults
+    at once) and quarantines freed blocks (use-after-free faults). It catches a
+    bug at ANY offset, not just the few a watchpoint covers. Page-granular and
+    slower -- a debugging aid. `why guard preload off` restores the normal
+    allocator."""
 
     def __init__(self):
         super().__init__("why guard", gdb.COMMAND_USER)
@@ -1273,6 +1308,19 @@ class WhyGuard(gdb.Command):
         if a in ("", "status"):
             extra = f" ({len(_GUARD_BLOCKS)} blocks, {_guard_count()} watchpoints)" if GUARD == "on" else ""
             print(f"whydbg guard: {GUARD}{extra}")
+            return
+        if a in ("preload", "preload on"):
+            so = _whyguard_lib()
+            gdb.execute(f"set environment LD_PRELOAD={so}")
+            print(f"whydbg guard: preload armed ({so}).\n"
+                  "Every allocation now gets its own guard page, and freed blocks are "
+                  "quarantined, so a use-after-free or overflow faults at the access and "
+                  "whydbg names it -- no rebuild. Page-granular and slower than the normal "
+                  "allocator (a debugging aid, not full ASan). Now `run` the program.")
+            return
+        if a == "preload off":
+            gdb.execute("unset environment LD_PRELOAD")
+            print("whydbg guard: preload off (LD_PRELOAD unset). `run` again for the normal allocator.")
             return
         if a == "on":
             track_on()
@@ -1287,7 +1335,7 @@ class WhyGuard(gdb.Command):
             _guard_clear()
             print("whydbg guard: off")
             return
-        raise gdb.GdbError("usage: why guard [on|off]")
+        raise gdb.GdbError("usage: why guard [on|off|preload|preload off]")
 
 
 class WhyFix(gdb.Command):
@@ -1330,7 +1378,7 @@ class WhyCheat(gdb.Command):
 
     def invoke(self, arg, from_tty):
         def row(cmd, what):
-            return f"   {BOLD}{cmd:<16}{RESET}{DIM}{what}{RESET}"
+            return f"   {BOLD}{cmd:<18}{RESET}{DIM}{what}{RESET}"
         out = [
             "",
             f"{CYAN}{BOLD} whydbg cheat sheet {RESET}{DIM}-- short forms; the long GDB commands still work{RESET}",
@@ -1357,6 +1405,7 @@ class WhyCheat(gdb.Command):
             row("why is <e>", "reverse-execute to why <e> is what it is"),
             row("why trace", "re-run with heap tracking + watchpoints"),
             row("why guard on", "catch a use-after-free / overflow live"),
+            row("why guard preload", "guard-page allocator: catch it at any offset, no rebuild"),
             row("why record on", "history on, then `why rewind` after a crash"),
             row("why cheat", "this sheet; `why` alone lists every subcommand"),
         ]

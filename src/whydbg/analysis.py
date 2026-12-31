@@ -1803,6 +1803,89 @@ def _exhaustion_report(sig: dict, ex: dict) -> dict:
     }
 
 
+def _whyguard_report(sig: dict) -> Optional[dict]:
+    """If the whyguard LD_PRELOAD allocator is active and the fault lands in one
+    of its guard pages (overflow) or a freed, quarantined block (use-after-free),
+    name the bug from the registry whyguard exports -- no glibc heap needed. The
+    .so is built with -g, so its globals read back as typed values."""
+    if sig.get("signo") not in (7, 11):
+        return None
+    try:
+        cnt = int(gdb.parse_and_eval("__whyguard_count"))
+        tbl = int(gdb.parse_and_eval("__whyguard_table")) & MASK64
+        ps = int(gdb.parse_and_eval("__whyguard_pagesize"))
+    except gdb.error:
+        return None  # whyguard not loaded
+    if tbl == 0 or cnt <= 0 or ps <= 0:
+        return None
+    fa = sig.get("fault_addr")
+    if fa is None:
+        fa = guess_fault_addr(sig)
+    if fa is None:
+        return None
+    fa &= MASK64
+    REC = 48  # six little-endian uint64
+    try:
+        raw = gp._read(tbl, min(int(cnt), 1 << 20) * REC)
+    except Exception:
+        return None
+    kind = hit = off = None
+    for i in range(min(int(cnt), len(raw) // REC)):
+        user, size, base, maplen, state, free_pc = struct.unpack_from("<6Q", raw, i * REC)
+        guard = base + maplen - ps
+        if state == 1 and guard <= fa < guard + ps:          # into the guard page
+            kind, hit, off = "heap-overflow", (user, size, free_pc), fa - (user + size)
+            break
+        if state == 2 and base <= fa < guard + ps:           # into a freed block
+            kind, hit, off = "use-after-free", (user, size, free_pc), fa - user
+            break
+    if hit is None:
+        return None
+    user, size, free_pc = hit
+    frames = stack()
+    uf = first_user(frames)
+    site = frame_of(uf).to_dict() if uf else None
+    if kind == "heap-overflow":
+        extra = f" (+{off} bytes)" if off else ""
+        text = (f"heap buffer overflow: {_site(site)} reached 0x{fa:x}, past the end of "
+                f"the {size}-byte block at 0x{user:x}{extra} -- caught at the access by "
+                f"the whyguard guard page, no rebuild")
+    else:
+        fsite = None
+        if free_pc:
+            try:
+                fsite, _ = site_at(int(free_pc) & MASK64)
+            except Exception:
+                fsite = None
+        freed = f", freed at {_site(fsite)}" if fsite else ""
+        text = (f"use after free: {_site(site)} touched 0x{fa:x} in a {size}-byte block "
+                f"at 0x{user:x} that was already freed{freed} -- caught at the access by "
+                f"the whyguard quarantine, no rebuild")
+    r = {
+        "signal": sig, "pc": int(gdb.parse_and_eval("$pc")) & MASK64,
+        "crash_site": site, "crash_line": source_line(uf) if uf else None,
+        "backtrace": [frame_of(f).to_dict() for f in frames[:10]],
+        "abort_message": None, "assertion": None, "threads": gp.thread_info(),
+        "crashed_in_allocator": False, "unfinished_free": None,
+        "bad_values": [{"value": fa, "source": "fault address"}],
+        "pointers": [], "int_values": [], "caller_pointers": [],
+        "heap_issues": [], "anomalies": [], "suspect_locations": [], "stack_arrays": [],
+        "rerun": None, "retracked": False, "fault_addr_guess": None,
+        "target": gp.connection_type(), "indirect_call": None,
+        "whyguard": {"block": user, "size": size, "offset": off, "kind": kind},
+        "verdict": {"kind": kind, "text": text},
+        "chain": [{"order": 1e18, "kind": "crash", "signal": sig["name"], "site": site,
+                   "line": source_line(uf) if uf else None}],
+    }
+    level, why = xp.rate(kind, {})
+    if kind == "heap-overflow":  # no glibc chunk here: whyguard owns the allocation
+        why = "a write past the end of the block; exploitability depends on what the allocator places after it"
+    r["exploit"] = {"rating": level, "reason": why, "lines": []}
+    r["mode"] = "instant"
+    r["signature"] = signature(r)
+    return r
+
+
 def _stack_exhaustion(sig: dict) -> Optional[dict]:
     """Runaway recursion: the fault is at the stack pointer (the guard page
     below the stack), or the stack is absurdly deep. No re-run needed, and a
@@ -1880,6 +1963,9 @@ def explain_crash(rerun: bool = True) -> dict:
         r["mode"] = "instant"
         r["signature"] = signature(r)
         return r
+    wg = _whyguard_report(signal_info())
+    if wg is not None:
+        return wg
     retracked = ensure_tracked() if rerun else False
     sig = signal_info()
     if not sig:

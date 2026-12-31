@@ -287,6 +287,28 @@ use-after-free at any offset is caught, not just the first field) plus the
 8-byte redzone past each live block (where a linear overflow lands first),
 evicting older freed blocks to make room. No recompile, no special allocator.
 
+**Going wider: `why guard preload`.** Hardware watchpoints are scarce, so
+`why guard on` covers a rolling window. To cover *every* allocation, `why guard
+preload` arms an LD_PRELOAD guard-page allocator (shipped as C, compiled on
+demand): each block gets its own guard page, and freed blocks are quarantined.
+A one-byte overflow or a use-after-free at any offset then faults at the access,
+and whydbg names it — on the unmodified binary, no rebuild:
+
+```
+(gdb) why guard preload
+(gdb) run
+
+ ✖ HEAP BUFFER OVERFLOW ───────────────────────────────── SIGSEGV · from memory
+   main (demo.c:16) reached 0x…, past the end of the 16-byte block at 0x…
+   — caught at the access by the whyguard guard page, no rebuild
+```
+
+It is page-granular (Electric Fence style): memory-heavy and slow, and it
+catches past-the-end overflow and use-after-free, not intra-object writes or
+underflow at ASan's byte-level redzone granularity. It is a debugging aid for
+the crash in front of you, not a reason to skip rebuilding with ASan when you
+can. `why guard preload off` restores the normal allocator.
+
 ### Suggested: `why fix`
 
 ```

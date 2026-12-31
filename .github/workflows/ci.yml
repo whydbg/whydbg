@@ -55,8 +55,10 @@ jobs:
         run: sh tests/integration/funcview_smoke.sh
       - name: why diff / taint
         run: sh tests/integration/diff_smoke.sh
-      - name: why guard (ASan-grade UAF / overflow on an unmodified binary)
+      - name: why guard (UAF / overflow on an unmodified binary, no rebuild)
         run: sh tests/integration/guard_smoke.sh
+      - name: why guard preload (guard-page allocator catches UAF / overflow)
+        run: sh tests/integration/whyguard_smoke.sh
       - name: why fix (suggested source patch)
         run: sh tests/integration/fix_smoke.sh
       - name: why is / expressions
