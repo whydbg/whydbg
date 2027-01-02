@@ -1,8 +1,9 @@
 """`why fix`: a candidate source change for the bug whydbg just named.
 
-These are suggestions, not guaranteed patches: whydbg prints them and never
-edits a file. Each maps the verdict to the smallest change that would stop this
-crash, with the real variable names where they can be read from the frame."""
+These are template hints keyed to the bug class, not computed or guaranteed
+patches: whydbg prints them and never edits a file. Each maps the verdict to a
+candidate change for that kind of bug, with the real variable names where they
+can be read from the frame."""
 from __future__ import annotations
 
 from typing import Optional, Tuple

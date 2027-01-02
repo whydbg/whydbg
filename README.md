@@ -104,7 +104,7 @@ output.)
 | Command | What it does | Cost |
 |---|---|---|
 | `why` | The verdict, with the evidence and the crashing line (printed automatically on a crash, and on loading a **core dump**). | Instant: reads the stopped process or core, changes nothing |
-| `why fix` | A candidate source change that would stop this crash, with the real variable names — reviewed, never applied. | Instant |
+| `why fix` | A template hint for the bug class, with the real variable names filled in — reviewed, never applied. | Instant |
 | `why is <expr>` | Reverse-executes to the writes that made `<expr>` what it is, newest first. | Needs `why record on` first |
 | `why guard [on\|off]` | Catches a use-after-free or overflow live, at the bad access, before (or without) any crash — at the access, no rebuild. | Watchpoints; turn on, then `run` |
 | `why cheat` | One-screen cheat sheet: the short GDB commands and the `why ...` family. | Instant |
@@ -316,11 +316,11 @@ off` restores the normal allocator.
    +     return;   /* or handle the missing value */
 ```
 
-`why fix` turns the verdict into the smallest source change that would stop the
-crash — guard a NULL pointer, null a freed one, bound a write, validate an
-assertion — with the real variable names read from the frame. It is a
-suggestion to review, not a guaranteed patch: whydbg prints it and never edits
-a file.
+`why fix` turns the verdict into a candidate source change keyed to the bug
+class — guard a NULL pointer, null a freed one, bound a write, validate an
+assertion — with the real variable names read from the frame. It is a template
+hint to review, not a computed or guaranteed patch: whydbg prints it and never
+edits a file.
 
 ## Ask Claude Code or Codex
 
@@ -527,8 +527,10 @@ What whydbg reads without any symbols:
 ### Real bugs
 
 `scripts/check-realbugs.py` downloads the vulnerable releases, builds them with debug
-info, runs the public proofs of concept and checks what `why trace` says (`why` for
-MuJS, whose 56,000 heap calls make a traced re-run take minutes):
+info, runs the public proofs of concept and checks what `why trace` says — or the
+instant `why` for sudo and MuJS, the two cases marked below (MuJS's 56,000 heap calls
+make a traced re-run take minutes; sudo's top-chunk corruption does not reproduce under
+heap tracking on the CI runners, so the check reads the instant verdict from memory):
 
 ![whydbg names the right bug class on 71 of 78 real-crash datapoints, across x86-64 and aarch64 at -O0 and -O2, with no unexpected failures](https://raw.githubusercontent.com/whydbg/whydbg/main/docs/realbugs.png)
 
@@ -539,7 +541,7 @@ ones below, built into the script. Regenerate the chart with
 
 | Bug | whydbg says |
 |---|---|
-| **CVE-2021-3156** sudo "Baron Samedit" | heap overflow: `set_cmnd (sudoers.c:974)` wrote past the end of the 203-byte block from `set_cmnd (sudoers.c:960)` (through `to`) |
+| **CVE-2021-3156** sudo "Baron Samedit" | heap overflow (instant `why`): `set_cmnd (sudoers.c:974)` wrote past the end of the 203-byte block from `set_cmnd (sudoers.c:960)` (through `to`) |
 | **CVE-2020-24343** MuJS, garbage collector frees a running function | use after free (instant `why`, 0.5 s): `FT` in `jsR_run (jsrun.c:1378)` points into a 136-byte block that is in tcache[0x90] |
 | **CVE-2014-6277** bash, Shellshock follow-up | uninitialized memory: `redirect->here_doc_eof` was never set after its block was allocated at `make_redirection (make_cmd.c:690)`; it held NULL when `copy_redirect (copy_cmd.c:129)` used it |
 | **CVE-2016-4074** jq, deep nesting | stack exhaustion: unbounded recursion through `jv_dump_term`, 32,773 frames deep (recursive call at `jv_print.c:215`) |
@@ -550,19 +552,24 @@ ones below, built into the script. Regenerate the chart with
 | Lua 5.2.3 #3, chunk with too many lines | out of bounds: `luai_ctype_` indexed with `token` = -1431367008, the low half of an address: an uninitialized integer |
 | Lua 5.4.4 #11, corrupted binary file | out of bounds: the loop runs `f->upvalues[i]` for `i` < 1, but `f->sizeupvalues` = 0; the count is never checked against the size |
 | Lua 5.4.3 #11, finalizer with an invalid stack | out of bounds: `p->upvalues[uv]` with `uv` = 0, outside the check `uv < p->sizeupvalues` (= 0) on the same line — an assert the build compiled out |
-| Lua 5.4.3 #9, stack still active when closing a state | type confusion: `ci->func` refers to the C function `luaB_error`, read as a Lua closure |
+| Lua 5.4.3 #9, stack still active when closing a state | type confusion (aarch64): `ci->func` refers to the C function `luaB_error`, read as a Lua closure — on x86-64 the crash surfaces as the null-deref it ends in, and the type-confusion root needs `why ask` (a known miss, in the script) |
 
 Of the 16 Lua bugs on [lua.org/bugs](https://www.lua.org/bugs.html) whose example
-crashes a 64-bit build, whydbg names the right kind of bug for 15 and reports only the
-null dereference a bug ends in for 1 (naming the NULL pointer). Every case, including
-the miss, is in the script. At `-O2` the optimiser deletes some of these bounds checks,
-so a few crashes surface as the plain null dereference they end in (whydbg names that)
-and one over-long-chunk case stops crashing; the script records the expected result per
-build, and CI runs both `-O0` and `-O2`.
+crashes a 64-bit build, whydbg names the right kind of bug for 15 on the canonical
+aarch64 `-O0` build and reports only the null dereference the last one ends in (naming
+the NULL pointer). The answer is not the same on every target: the architecture and the
+optimisation level change where a crash lands and what it surfaces as. At `-O2` the
+optimiser deletes some bounds checks, so a few crashes surface as the plain null
+dereference they end in (whydbg names that) and one over-long-chunk case stops crashing;
+on x86-64 a couple of cases (5.4.3 #9, 5.2.3 #3) surface differently or without an
+out-of-bounds signature. The script records the expected result per architecture and
+build, CI runs both `-O0` and `-O2`, and those per-target differences are exactly the 7
+known misses in the 71-of-78 total above. Every case, including the misses, is in the
+script.
 
 ```
 (gdb) run -s '\' AAAA…
-(gdb) why trace
+(gdb) why
 
  ✖ HEAP BUFFER OVERFLOW ─────────────────────────────────────────── SIGABRT
 
